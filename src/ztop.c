@@ -31,8 +31,10 @@ static bool console_opt;
 
 /* The stub in src/zmcs.s addresses these fields by offset, and those are
  * the -m32 offsets: a pointer is 4 bytes there, so the same struct on a
- * 64-bit host has a different shape and the check would only be noise. */
-#if defined(__MVS__)
+ * 64-bit host has a different shape and the check would only be noise.
+ * The guard exists for the Linux sanitizer build, not as a portability
+ * claim. */
+#ifdef __MVS__
 static_assert(offsetof(zmcs_req, save) == 40, "zmcs_req.save");
 static_assert(offsetof(zmcs_req, csa) == 184, "zmcs_req.csa");
 static_assert(offsetof(zmcs_req, alet) == 32, "zmcs_req.alet");
@@ -43,7 +45,7 @@ static_assert(offsetof(zmcs_req, rsn) == 24, "zmcs_req.rsn");
 static_assert(offsetof(zmcs_req, csa) + 4 == 188, "zmcs_req.csa: runs into the next object");
 #endif
 
-#if defined(__MVS__)
+#ifdef __MVS__
 /* HLASM upcases the ESD name of the CSECT, so the assembler side is
  * exported as ZVSLIST whatever case the source is written in. */
 extern int zvslist(void *) __asm__("ZVSLIST");
@@ -58,9 +60,10 @@ typedef struct zreq {
     void *wk;
     int rc;
     void *self;
-    unsigned long long save[18];
+    alignas(8) unsigned long long save[18];
     int space;
 } zreq;
+static_assert(alignof(zreq) == 8, "zreq: save[] is 144 bytes");
 static_assert(offsetof(zreq, self) == 16, "zreq.self");
 static_assert(offsetof(zreq, save) == 24, "zreq.save");
 static_assert(offsetof(zreq, space) == 168, "zreq.space");
