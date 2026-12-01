@@ -320,6 +320,26 @@ Four z/OS details are load-bearing:
   7-bit is also why the frame is ASCII in the source and only the terminal
   draws the box.  `make tag` retags a tree that predates the file.
 
+## Character conversion and tags
+
+`F_CONTROL_CVT` and a file's tag are properties of the open file description,
+not of the process.  `stdout` and `stderr` are the shell's descriptions,
+shared with everything it starts, so a program that arms, disarms or restores
+conversion on them changes what the shell writes next: whoson 1.12 switched
+conversion off at exit and left every later prompt as raw ASCII at a pty that
+decodes IBM-1047, 1.13's restore pinned a CCSID on a pipe, and 1.14 saved and
+put the setting back around each run and was still writing to the shell's
+description.  Reproduced in zash, bash, zsh and `sh` on CBT; gone in whoson
+1.15, which writes ASCII at a terminal and makes no `fcntl` there at all.
+
+- ztop changes no conversion and no tag on a descriptor it did not create.
+  The EBCDIC build writes EBCDIC and the terminal converts it, which is the
+  whole mechanism described under `## The terminal`.
+- A file ztop creates is tagged to match its bytes, IBM-1047.
+- The rule and the zopen convention behind it -- tag the files you create
+  819 in an ASCII build, leave everyone else's descriptors alone -- are in
+  whoson's and zash's `C-PROGRAMMING-STANDARDS.md` 5.2.
+
 ## One table for the keys
 
 The keys are a table of bindings (`tui_binding`: key, label, group, the
