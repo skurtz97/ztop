@@ -432,7 +432,8 @@ files can say why they remain rather than being silently carried:
   size query; a terminal that ignores `ESC[6n` falls back to
   `COLUMNS`/`LINES` or 80x24.
 - The jobs view lists every address space and its ASID and ASCB; job name
-  lookup uses the documented `ASCBJBNS` pointer.  Sorting, filtering and
+  lookup prefers `ASCBJBNI` and falls back to `ASCBJBNS`, because a batch
+  job has only the former.  Sorting, filtering and
   per-job storage are not implemented.
 - CPU-measurement counters.  The machine has the facility: a probe read
   `STFLE` bit 67 (counter facility), 68 (sampling) and 142 (store CPU
