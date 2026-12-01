@@ -155,8 +155,9 @@ Projects build in ASCII mode (`-fzos-le-char-mode=ascii`, CCSID 819 / ISO8859-1)
 
 ### 5.2 File Tagging and Automatic Conversion
 * Tagging: On z/OS UNIX, source code and text files are tagged ISO8859-1 (`chtag -t -c ISO8859-1`).
-* Runtime Conversion: Use `fcntl(fd, F_CONTROL_CVT, ...)` to manage programmatic conversion.
-* ASCII Build Tagging Rule: In ASCII builds, newly created text files, pipes, and inherited stdout must be explicitly tagged IBM-1047 with programmatic conversion enabled so standard z/OS tools read them correctly.
+* Never change a descriptor you did not create: no retagging, and no `fcntl(fd, F_CONTROL_CVT, ...)` on `stdout`, `stderr` or any inherited descriptor. The tag and the conversion state belong to the open file description, not to the process, and the caller shares that description with everything it starts. A program that arms conversion on the shell's pty, switches it off, or saves and puts it back, changes what the shell writes next: whoson 1.12 left the prompt as raw ASCII at a pty that decodes IBM-1047, 1.13's restore pinned a CCSID on a pipe, and 1.14 still wrote to the shell's description on every run. Reproduced in zash, bash, zsh and `sh` on CBT, fixed by leaving the terminal alone.
+* Runtime Conversion: `F_CONTROL_CVT` is for a descriptor the program opened itself -- its own file, its own pipe -- where the tag and the conversion are part of what it hands its reader. A terminal needs nothing: a pty converts the write, so a plain ASCII `printf` arrives readable on z/OS without any `fcntl` call.
+* A file you create is tagged to match its bytes: ISO8859-1 (CCSID 819) in an ASCII build, IBM-1047 in an EBCDIC build.
 * zopen conventions: Wherever possible, character conversion follows the zopen community's guidance -- a file created in ASCII mode is tagged ISO8859-1 (CCSID 819) at open time via `setccsid()`/`__fchattr()`, the call is double-guarded with `#ifdef __MVS__` and `#if (__CHARSET_LIB == 1)`, and the same tagging is applied from the shell with `chtag -tc819`. See [zopen community -- C pipe, C open do not tag newly created file descriptors](https://zopen.community/Guides/CommonSolutions#c-pipe-c-open-do-not-tag-newly-created-file-descriptors).
 
 ### 5.3 System Data Areas and Control Blocks
