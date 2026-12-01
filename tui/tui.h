@@ -75,7 +75,9 @@ enum { TUI_SEL_BG = 236 };
 #define TUI_WARN TUI_STYLE(222, TUI_COLOR_DEFAULT, 0)
 #define TUI_BAD TUI_STYLE(203, TUI_COLOR_DEFAULT, TUI_BOLD)
 #define TUI_TAB_ON TUI_STYLE(16, 75, TUI_BOLD)
-#define TUI_TAB_OFF TUI_STYLE(110, TUI_COLOR_DEFAULT, 0)
+/* Inactive tabs sit on the header bar's surface, not on the terminal's own
+ * background, or the bar would look punched through. */
+#define TUI_TAB_OFF TUI_STYLE(110, 235, 0)
 #define TUI_ACCENT TUI_STYLE(75, TUI_COLOR_DEFAULT, TUI_BOLD)
 #define TUI_META TUI_STYLE(61, TUI_COLOR_DEFAULT, 0)
 #define TUI_KEYCAP TUI_STYLE(16, 111, TUI_BOLD)
@@ -232,7 +234,8 @@ int tui_tabs_draw(tui *t, int x, int y, const char *const *labels, int n,
 /** @brief Which tab covers cell @p x, or -1.  Tabs start at column 0. */
 int tui_tabs_hit(int x, const char *const *labels, int n);
 
-/** Cycle tabs with left/right/tab/backtab; true when it was consumed. */
+/** Cycle tabs with left/right/tab/backtab, select one with 1..9; true when
+ * it was consumed. */
 bool tui_tabs_key(int key, int *active, int n);
 
 /** @brief One key binding, for the footer and the help overlay. */
