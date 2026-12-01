@@ -78,11 +78,17 @@ ztop -d -c              the same, with the MCS console (LOG view)
 With a terminal and no report option, `ztop` starts the full-screen view.
 Anything that selects a report (`-a`, `-s`, `-j`, `-x`) or pipes the output
 gets the one-shot text instead, suitable for `grep` and for a shell
-prompt.  There are seven views, selected with `TAB`:
+prompt.  The screen is three panes: the left lists the sections of the
+system, the middle the objects in the selected section -- subpools,
+address spaces, processes, data sets, console lines -- and the right
+describes the object under the cursor.  STORAGE folds open into its four
+areas; it is the only section with children so far.  Below 100 columns
+the detail pane gives way to a popup on `Enter`.
 
-| view | |
+| section | |
 | --- | --- |
-| STORAGE | CSA, SQA, LSQA and the private area, one table per area |
+| STORAGE | the four areas, anything allocated and free in each |
+| CSA, SQA, LSQA, PVT | one subpool table per area; the private area folds by owning TCB |
 | SYSTEM | system and host, IPL date and time, real storage, address spaces |
 | JOBS | ASID, job name and ASCB address for every address space |
 | PAGING | auxiliary storage flags and the page data sets from ASMVT |
@@ -92,16 +98,17 @@ prompt.  There are seven views, selected with `TAB`:
 
 | key | |
 | --- | --- |
-| `TAB`, `Shift-TAB`, click a tab | next / previous view |
-| `1`..`7` | in STORAGE `1`..`4` are the areas; `5`..`7`, and any digit in another view, switch view |
+| `TAB`, `Shift-TAB`, `â`/`â` | move between the panes |
+| `1`..`4` | CSA, SQA, LSQA, PVT |
+| `5`..`9`, `0` | SYSTEM, JOBS, PAGING, PROCESSES, FILE SYSTEMS, CONSOLE |
+| `[`, `]`, `â`/`â` in the left pane | previous / next row of the sections pane |
+| `Enter` | open or fold the STORAGE group, move into the section's list, or open the popup's fields |
 | `p` | pause/resume refresh |
 | `r` | collect now |
 | `+`/`-` | refresh 1..60 s |
-| `j`/`k`, arrows, `PgUp`/`PgDn`, `g`/`G` | move and scroll the selected table |
+| `j`/`k`, arrows, `PgUp`/`PgDn`, `g`/`G` | move and scroll the selected list |
 | wheel, click a row | scroll, select a row |
 | `s`, `S` | next sort column, reverse it (the header shows both) |
-| `Enter` | every field of the selected subpool, or of the TCB |
-| `i` | inspector pane beside the table (width permitting) |
 | `t` | in the private area: fold the subpools by owning TCB |
 | `/` | filter the table (`Enter` keeps it, `ESC` clears it) |
 | `:` | command: `csa` `sqa` `lsqa` `pvt` `sys` `jobs` `page` `ps` `fs` `fold` `pause` `help` `quit` |
@@ -109,8 +116,8 @@ prompt.  There are seven views, selected with `TAB`:
 | `q` | quit |
 
 Each table remembers its own selection and scroll position, so switching
-views does not lose your place; a filter survives a tab switch, and `ESC`
-on the filter line removes it.  The status line shows the subpool or
+sections does not lose your place; a filter survives a section switch, and
+`ESC` on the filter line removes it.  The status line shows the subpool or
 address space under the cursor.  The design, including why the data
 sources are what they are, is in [DESIGN.md](DESIGN.md); the coding
 standards are in [C-PROGRAMMING-STANDARDS.md](C-PROGRAMMING-STANDARDS.md).
