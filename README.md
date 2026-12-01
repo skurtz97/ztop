@@ -129,7 +129,7 @@ the last command did nothing; a unique match also shows the rest of its
 name greyed where the cursor would leave it.  The design,
 including why the data sources are what they are, is in
 [DESIGN.md](DESIGN.md); the coding standards are in
-[C-PROGRAMMING-STANDARDS.md](C-PROGRAMMING-STANDARDS.md).
+[STANDARDS.md](STANDARDS.md).
 
 ## What it is not
 
