@@ -358,7 +358,7 @@ description.  Reproduced in zash, bash, zsh and `sh` on CBT; gone in whoson
 - A file ztop creates is tagged to match its bytes, IBM-1047.
 - The rule and the zopen convention behind it -- tag the files you create
   819 in an ASCII build, leave everyone else's descriptors alone -- are in
-  whoson's and zash's `C-PROGRAMMING-STANDARDS.md` 5.2.
+  whoson's and zash's `STANDARDS.md` 5.2.
 
 ## One table for the keys
 
@@ -427,7 +427,7 @@ types are `typedef struct name { ... } name;`, so code says `tui *t`, not
 C++ program can include the library header.  The sources clang compiles
 on Linux use the same flags the z/OS build uses; Linux is where the
 sanitizers run, not a platform the program targets (see
-`C-PROGRAMMING-STANDARDS.md`, 1.4).
+`STANDARDS.md`, 1.4).
 
 One `constexpr` does not survive the target compiler: IBM Open XL 2.2
 rejects `static constexpr char ZTOP_VERSION[] = "0.3";` with "constexpr
