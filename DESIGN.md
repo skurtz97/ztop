@@ -363,15 +363,18 @@ description.  Reproduced in zash, bash, zsh and `sh` on CBT; gone in whoson
 
 The keys are a table of bindings (`tui_binding`: key, label, group, the
 sections it applies to, whether it fits in the footer).  The footer line
-and the `?` overlay are both generated from that table, so a key cannot be
-documented in one place and forgotten in the other, and the section mask
-keeps `/`, `j`/`k` and `s` out of sections where they would do nothing.  The
-application's key handling is one `switch`-free chain of comparisons in
-`update()`; the table is a description of it, not a second implementation.
-The decoder resolves modified CSI sequences (`ESC[1;5C`) and SS3 keys
-(`ESC O P`) to their base key and consumes the whole sequence before the
-table sees it: a terminal's Ctrl-arrow must not drop its tail into the
-keymap, where a digit would be a section.
+(the row above the command line) and the `?` overlay are both generated
+from that table, so a key cannot be documented in one place and forgotten
+in the other, and the section mask keeps `/`, `j`/`k` and `s` out of
+sections where they would do nothing.  The application's key handling is
+one `switch`-free chain of comparisons in `update()`; the table is a
+description of it, not a second implementation.  The last row is the
+command line, drawn whether or not it has focus; `:` focuses it, `Enter`
+runs and blurs it so single keys keep working, and `panes_of` stops the
+panes one row above it.  The decoder resolves modified CSI sequences
+(`ESC[1;5C`) and SS3 keys (`ESC O P`) to their base key and consumes the
+whole sequence before the table sees it: a terminal's Ctrl-arrow must not
+drop its tail into the keymap, where a digit would be a section.
 
 ## Colour and layout
 
