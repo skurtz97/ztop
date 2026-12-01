@@ -78,11 +78,19 @@ ztop -d -c              the same, with the MCS console (LOG view)
 With a terminal and no report option, `ztop` starts the full-screen view.
 Anything that selects a report (`-a`, `-s`, `-j`, `-x`) or pipes the output
 gets the one-shot text instead, suitable for `grep` and for a shell
-prompt.  There are seven views, selected with `TAB`:
+prompt.  The screen is three panes: the left lists the sections of the
+system, the middle the objects in the selected section -- subpools,
+address spaces, processes, data sets, console lines -- and the right
+describes the object under the cursor.  The left pane is a menu: each row
+carries its short code, and typing the code selects it (`1` STORAGE, then
+`1a`..`1d` for its areas).  STORAGE folds open into its four
+areas; it is the only section with children so far.  Below 100 columns
+the detail pane gives way to a popup on `Enter`.
 
-| view | |
+| section | |
 | --- | --- |
-| STORAGE | CSA, SQA, LSQA and the private area, one table per area |
+| STORAGE | the four areas, anything allocated and free in each |
+| CSA, SQA, LSQA, PVT | one subpool table per area; the private area folds by owning TCB |
 | SYSTEM | system and host, IPL date and time, real storage, address spaces |
 | JOBS | ASID, job name and ASCB address for every address space |
 | PAGING | auxiliary storage flags and the page data sets from ASMVT |
@@ -92,28 +100,32 @@ prompt.  There are seven views, selected with `TAB`:
 
 | key | |
 | --- | --- |
-| `TAB`, `Shift-TAB`, click a tab | next / previous view |
-| `1`..`7` | in STORAGE `1`..`4` are the areas; `5`..`7`, and any digit in another view, switch view |
+| `1`..`9` | the left menu's numbered row (`1` STORAGE, `2` SYSTEM, `3` JOBS, ...) |
+| `a`..`d` | with STORAGE open, its areas (`1a` CSA, `1b` SQA, `1c` LSQA, `1d` PVT) |
+| `TAB`, `Shift-TAB`, `â`/`â` | move between the panes |
+| `[`, `]`, `â`/`â` in the left menu, wheel | previous / next row; the menu scrolls to keep it in sight |
+| `Enter` | open or fold the STORAGE group, move into the section's list, or open the popup's fields |
 | `p` | pause/resume refresh |
 | `r` | collect now |
 | `+`/`-` | refresh 1..60 s |
-| `j`/`k`, arrows, `PgUp`/`PgDn`, `g`/`G` | move and scroll the selected table |
+| `j`/`k`, arrows, `PgUp`/`PgDn`, `g`/`G` | move and scroll the selected list |
 | wheel, click a row | scroll, select a row |
 | `s`, `S` | next sort column, reverse it (the header shows both) |
-| `Enter` | every field of the selected subpool, or of the TCB |
-| `i` | inspector pane beside the table (width permitting) |
 | `t` | in the private area: fold the subpools by owning TCB |
 | `/` | filter the table (`Enter` keeps it, `ESC` clears it) |
-| `:` | command: `csa` `sqa` `lsqa` `pvt` `sys` `jobs` `page` `ps` `fs` `fold` `pause` `help` `quit` |
+| `:` | focus the command line on the last row: `csa` `sqa` `lsqa` `pvt` `sys` `jobs` `page` `ps` `fs` `fold` `pause` `help` `quit` |
 | `?` | help |
 | `q` | quit |
 
 Each table remembers its own selection and scroll position, so switching
-views does not lose your place; a filter survives a tab switch, and `ESC`
-on the filter line removes it.  The status line shows the subpool or
-address space under the cursor.  The design, including why the data
-sources are what they are, is in [DESIGN.md](DESIGN.md); the coding
-standards are in [C-PROGRAMMING-STANDARDS.md](C-PROGRAMMING-STANDARDS.md).
+sections does not lose your place; a filter survives a section switch, and
+`ESC` on the filter line removes it.  The status line shows the subpool or
+address space under the cursor.  The command line is always the last row:
+`:` puts the cursor in it, `Enter` runs the command and gives the keys back
+to the panes, and the text stays there until the next command.  The design,
+including why the data sources are what they are, is in
+[DESIGN.md](DESIGN.md); the coding standards are in
+[C-PROGRAMMING-STANDARDS.md](C-PROGRAMMING-STANDARDS.md).
 
 ## What it is not
 

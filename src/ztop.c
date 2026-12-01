@@ -23,7 +23,7 @@
 #include "vsm.h"
 #include "zmcs.h"
 
-static const char ZTOP_VERSION[] = "0.3";
+static const char ZTOP_VERSION[] = "0.4";
 
 /* The console is opt-in: opening it calls MODESET, and an unauthorized
  * program does not get a return code from that, it gets S047. */
@@ -42,7 +42,8 @@ static_assert(offsetof(zmcs_req, ecb) == 28, "zmcs_req.ecb");
 static_assert(offsetof(zmcs_req, rsn) == 24, "zmcs_req.rsn");
 /* The end of the last field, not sizeof: save[] forces 8-byte alignment,
  * so sizeof is 192 on -m32 and the padding is not part of the interface. */
-static_assert(offsetof(zmcs_req, csa) + 4 == 188, "zmcs_req.csa: runs into the next object");
+static_assert(offsetof(zmcs_req, csa) + 4 == 188,
+              "zmcs_req.csa: runs into the next object");
 #endif
 
 #ifdef __MVS__
@@ -314,6 +315,32 @@ typedef struct pvt_row {
  * and it never grows. */
 enum { LOG_LINES = 256, LOG_COLS = 200 };
 
+/* The browser's sections, in the order the left pane lists them: the four
+ * storage areas, then one section each for the rest.  SEC_* also indexes
+ * the keymap masks. */
+enum {
+    SEC_CSA,
+    SEC_SQA,
+    SEC_LSQA,
+    SEC_PVT,
+    SEC_SYSTEM,
+    SEC_JOBS,
+    SEC_PAGING,
+    SEC_PS,
+    SEC_FS,
+    SEC_LOG,
+    SEC_STORAGE, /* the group row: the four areas as one openable folder */
+    SEC_COUNT
+};
+static const char *const sec_names[SEC_COUNT] = {
+    "CSA",    "SQA",       "LSQA",         "PVT",     "SYSTEM",  "JOBS",
+    "PAGING", "PROCESSES", "FILE SYSTEMS", "CONSOLE", "STORAGE",
+};
+/* The collector and the storage code predate the browser and switch on
+ * tab and sub; the browser keeps those two derived from the section. */
+static const int sec_tab[SEC_COUNT] = {0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 0};
+static const int sec_sub[SEC_COUNT] = {0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0};
+
 typedef struct app {
     vsm_info info[4];
     bool have[4];
@@ -328,7 +355,10 @@ typedef struct app {
     int collect_ms;
     bool paused;
     bool help;
-    int tab;
+    int sec;       /* the left pane's selection */
+    int pane;      /* 0 sections, 1 objects */
+    bool sto_open; /* the STORAGE group is expanded */
+    int tab;       /* derived from sec, for the collector and the old views */
     int sub;
     tui_table storage;
     tui_table jobs;
@@ -341,7 +371,6 @@ typedef struct app {
     bool popup;
     bool pvt_fold;
     bool tcb_popup;
-    bool inspector;
     char filter[32];
     tui_input fin;
     tui_input cin;
@@ -352,6 +381,8 @@ typedef struct app {
     unsigned char trend[4][32]; /* per-area use%, newest last */
     int ntrend[4];
     tui_viewport pvt_vp;
+    tui_viewport kv_vp;  /* SYSTEM and PAGING rows */
+    tui_viewport sec_vp; /* the left menu's scroll, when it cannot fit */
     pvt_row pvt[VSM_MAX_SUB];
     int npvt;
     uss_ps_list ps;
@@ -377,6 +408,14 @@ typedef struct app {
 
 enum { SS_SP, SS_KEY, SS_BLOCKS, SS_USED, SS_FREE, SS_LARGEST, SS_COUNT };
 enum { JS_ASID, JS_JOB, JS_ADDR, JS_COUNT };
+
+/* One row of the SYSTEM or PAGING middle pane.  The value is formatted
+ * here, not in the draw, because the detail pane reads the same row. */
+typedef struct kvrow {
+    char label[16];
+    char value[48];
+    tui_style st;
+} kvrow;
 
 static const char *const sub_sort_names[SS_COUNT] = {
     "sp", "key", "blocks", "used", "free", "largest",
@@ -478,46 +517,82 @@ static void build_pvt(app *a) {
     }
 }
 
-/* The viewport and row count the keys act on, so a folded PVT and the JOBS
- * table never need their own copy of the movement code. */
+/* The viewport and row count the keys act on, whichever section is open,
+ * so a folded PVT and the JOBS table never need their own copy of the
+ * movement code. */
 static bool folded(const app *a) {
-    return a->tab == 0 && a->sub == 3 && a->pvt_fold;
+    return a->sec == SEC_PVT && a->pvt_fold;
 }
 
 static tui_viewport *vp_of(app *a) {
-    if (folded(a))
-        return &a->pvt_vp;
-    if (a->tab == 2)
+    if (a->sec <= SEC_PVT)
+        return folded(a) ? &a->pvt_vp : &a->storage.vp;
+    if (a->sec == SEC_JOBS)
         return &a->jobs.vp;
-    if (a->tab == 4)
+    if (a->sec == SEC_PS)
         return &a->pst.vp;
-    if (a->tab == 5)
+    if (a->sec == SEC_FS)
         return &a->fst.vp;
-    if (a->tab == 6)
+    if (a->sec == SEC_LOG)
         return &a->log_vp;
-    return &a->storage.vp;
+    return &a->kv_vp;
 }
+
+static int build_rows(const app *a, kvrow *rows, int max);
 
 static int vrows(const app *a) {
-    if (folded(a))
-        return a->npvt;
-    if (a->tab == 2)
+    kvrow tmp[16];
+
+    if (a->sec <= SEC_PVT)
+        return folded(a) ? a->npvt : a->sub_rows;
+    if (a->sec == SEC_JOBS)
         return a->job_rows;
-    if (a->tab == 4)
+    if (a->sec == SEC_PS)
         return a->ps.nproc;
-    if (a->tab == 5)
+    if (a->sec == SEC_FS)
         return a->fs.nfs;
-    if (a->tab == 6)
+    if (a->sec == SEC_LOG)
         return a->nlog;
-    return a->sub_rows;
+    if (a->sec == SEC_STORAGE)
+        return 4;
+    return build_rows(a, tmp, 16);
 }
 
-static int vheight(const app *a, int h) {
-    if (a->tab == 0)
-        return h - 8;
-    if (a->tab == 2 || a->tab == 4 || a->tab == 5 || a->tab == 6)
-        return h - 6;
-    return 0;
+/* The middle pane's body: the box border takes the outermost cells. */
+static tui_rect pane_body(tui_rect r) {
+    return (tui_rect){r.x + 1, r.y + 1, r.w - 2, r.h - 2};
+}
+
+/* The pane geometry, shared by the draw and the hit test so a click lands
+ * on what it looks like.  The detail column exists only when there is
+ * width to spare; below 100 columns Enter opens the popup instead. */
+typedef struct panes {
+    tui_rect left, mid, right;
+    bool side;
+} panes;
+
+static panes panes_of(int w, int h) {
+    panes p;
+    /* header, key legend and the command line that is always on screen */
+    tui_rect full = {0, 1, w, h - 3};
+
+    p.left = (tui_rect){0, 0, 0, 0};
+    p.right = p.left;
+    p.mid = full;
+    p.side = w >= 100;
+    if (w >= 60 && h >= 16) {
+        tui_split_h(full, w >= 84 ? 18 : 16, &p.left, &p.mid);
+        if (p.side) {
+            int rw = w / 3;
+
+            if (rw < 36)
+                rw = 36;
+            if (rw > 60)
+                rw = 60;
+            tui_split_h(p.mid, p.mid.w - rw, &p.mid, &p.right);
+        }
+    }
+    return p;
 }
 
 static int cmp_u32(uint32_t a, uint32_t b) {
@@ -767,122 +842,81 @@ static void collect(app *a) {
                           (t1.tv_nsec - t0.tv_nsec) / 1000000);
 }
 
-/* Tab bit for the KeyMap's per-view mask. */
+/* Section bit for the keymap's per-section mask. */
 enum {
-    TABBITS_STORAGE = 1u << 0,
-    TABBITS_SYSTEM = 1u << 1,
-    TABBITS_JOBS = 1u << 2,
-    TABBITS_PAGING = 1u << 3,
-    TABBITS_PS = 1u << 4,
-    TABBITS_FS = 1u << 5,
-    TABBITS_LOG = 1u << 6,
-    TABBITS_ALL = 0x7Fu,
-    TABBITS_ROWS = TABBITS_STORAGE | TABBITS_JOBS | TABBITS_PS | TABBITS_FS |
-        TABBITS_LOG,
+    MB_STORAGE = (1u << SEC_CSA) | (1u << SEC_SQA) | (1u << SEC_LSQA) |
+        (1u << SEC_PVT),
+    MB_SORTABLE = MB_STORAGE | (1u << SEC_JOBS),
+    MB_FOLD = 1u << SEC_PVT,
+    MB_ALL = (1u << SEC_COUNT) - 1,
 };
 
 /* One table drives the footer hint and the ? overlay, so a key that moves
  * cannot be documented in one place and forgotten in the other. */
 static const tui_binding keymap[] = {
-    /* views */
-    {"TAB", "next view", "views", TABBITS_ALL, true},
-    {"S-TAB", "previous view", "views", TABBITS_ALL, false},
-    {"1-7", "area, or view", "views", TABBITS_ALL, false},
-    {"click", "a tab", "views", TABBITS_ALL, false},
-    {"/", "filter", "views", TABBITS_STORAGE | TABBITS_JOBS, false},
-    {":", "command", "views", TABBITS_ALL, true},
+    /* panes */
+    {"1-9", "section", "panes", MB_ALL, true},
+    {"1a", "a storage area", "panes", MB_ALL, false},
+    {"TAB", "pane", "panes", MB_ALL, true},
+    {"S-TAB", "pane", "panes", MB_ALL, false},
+    {"[ ]", "section", "panes", MB_ALL, false},
+    {"Enter", "into, details", "panes", MB_ALL, false},
+    {":", "command", "panes", MB_ALL, true},
     /* moving */
-    {"j k", "one row", "moving", TABBITS_ROWS, false},
-    {"PgUp PgDn", "a page", "moving", TABBITS_ROWS, false},
-    {"g G", "first, last", "moving", TABBITS_ROWS, false},
-    {"wheel", "scroll", "moving", TABBITS_ROWS, false},
-    {"Enter", "details", "moving", TABBITS_STORAGE, false},
-    {"i", "inspector", "moving", TABBITS_STORAGE, false},
-    {"t", "fold TCBs", "moving", TABBITS_STORAGE, false},
-    {"s S", "sort, reverse", "moving", TABBITS_STORAGE | TABBITS_JOBS, true},
+    {"j k", "one row", "moving", MB_ALL, false},
+    {"PgUp PgDn", "a page", "moving", MB_ALL, false},
+    {"g G", "first, last", "moving", MB_ALL, false},
+    {"wheel", "scroll", "moving", MB_ALL, false},
+    {"s S", "sort, reverse", "moving", MB_SORTABLE, true},
+    {"/", "filter", "moving", MB_SORTABLE, false},
+    {"t", "fold TCBs", "moving", MB_FOLD, false},
     /* the screen */
-    {"q", "quit", "the screen", TABBITS_ALL, true},
-    {"p", "pause", "the screen", TABBITS_ALL, false},
-    {"r", "refresh now", "the screen", TABBITS_ALL, false},
-    {"+ -", "1..60 s", "the screen", TABBITS_ALL, false},
-    {"?", "help", "the screen", TABBITS_ALL, true},
+    {"q", "quit", "the screen", MB_ALL, true},
+    {"p", "pause", "the screen", MB_ALL, false},
+    {"r", "refresh now", "the screen", MB_ALL, false},
+    {"+ -", "1..60 s", "the screen", MB_ALL, false},
+    {"?", "help", "the screen", MB_ALL, true},
 };
 enum { KEYMAP_COUNT = (int)(sizeof keymap / sizeof keymap[0]) };
 
-/* Drawn and hit-tested from the same array, so a click lands on the tab it
- * names. */
-static const char *const tab_labels[7] = {
-    "1 STORAGE", "2 SYSTEM", "3 JOBS", "4 PAGING", "5 PS", "6 FS", "7 LOG",
-};
-
 static void draw_header(tui *t, const app *a) {
     char now[16];
-    char right[64];
     char ident[96];
+    char seg[24];
     time_t clock_now = time(nullptr);
     struct tm tm;
+    int x, maxw;
 
     (void)localtime_r(&clock_now, &tm);
     (void)strftime(now, sizeof now, "%H:%M:%S", &tm);
     tui_fill(t, 0, 0, t->w, 1, ' ', TUI_BAR);
-    tui_printf(t, 1, 0, 7, TUI_KEYCAP, " ztop ");
-    tui_printf(t, 7, 0, 8, TUI_META, "%s |", ZTOP_VERSION);
-    /* The identity stays on screen in every view: who you are looking at
-     * should not need a tab. */
+    tui_printf(t, 0, 0, 11, TUI_KEYCAP, " ztop %s ", ZTOP_VERSION);
+
+    /* The clock never moves; the interval takes the slot before it, and
+     * the identity takes what is left. */
+    x = t->w - 9;
+    tui_printf(t, x, 0, 8, TUI_PLAIN, "%s", now);
+    if (a->collect_ms > 0)
+        (void)snprintf(seg, sizeof seg, "%ds %dms", a->interval, a->collect_ms);
+    else
+        (void)snprintf(seg, sizeof seg, "%ds <1ms", a->interval);
+    if (x - 3 - (int)strlen(seg) > 12) {
+        x -= 2 + (int)strlen(seg);
+        tui_printf(t, x, 0, (int)strlen(seg), TUI_META, "%s", seg);
+    }
+    maxw = x - 3 - 11;
+    if (maxw < 6)
+        return;
+    if (a->paused) {
+        tui_printf(t, 11, 0, 9, TUI_WARN, " PAUSED ");
+        return;
+    }
     if (a->have_sys)
-        (void)snprintf(ident, sizeof ident, "%s | %s | %s", a->sys.sysname,
-                       a->sys.os, a->sys.machine);
+        (void)snprintf(ident, sizeof ident, "%s %s", a->sys.sysname, a->sys.os);
     else
         (void)snprintf(ident, sizeof ident, "%s", a->host);
-    tui_printf(t, 14, 0, t->w - 40, TUI_PLAIN, "%s", ident);
-    if (a->collect_ms > 0)
-        (void)snprintf(right, sizeof right, "collect %dms   %s", a->collect_ms,
-                       now);
-    else
-        (void)snprintf(right, sizeof right, "collect <1ms   %s", now);
-    tui_printf(t, t->w - 1 - (int)strlen(right), 0, (int)strlen(right),
-               TUI_PLAIN, "%s", right);
-    if (a->paused)
-        tui_printf(t, t->w - 9 - (int)strlen(right), 0, 8, TUI_WARN,
-                   " PAUSED ");
+    tui_printf(t, 11, 0, maxw, TUI_PLAIN, "%s", ident);
 }
-
-static void draw_tabs(tui *t, const app *a) {
-    int x = tui_tabs_draw(t, 0, 1, tab_labels, 7, a->tab);
-
-    tui_printf(t, x + 1, 1, t->w - x - 2, TUI_META, "refresh %ds  +/-",
-               a->interval);
-}
-
-/** @brief A line of text set into the panel's bottom border, like its
- * title. */
-static void footer_line(tui *t, const char *text, tui_style st) {
-    tui_printf(t, 3, t->h - 2, t->w - 6, st, " %s ", text);
-}
-
-/** @brief A dim label and its value, one blank apart. */
-static void kv(tui *t, int x, int y, int maxw, const char *label,
-               const char *value, tui_style st) {
-    int ll = (int)strlen(label);
-
-    if (ll >= maxw - 1)
-        return;
-    tui_printf(t, x, y, ll, TUI_META, "%s", label);
-    tui_printf(t, x + ll + 1, y, maxw - ll - 1, st, "%s", value);
-}
-
-/** @brief kv on one row, abandoned when it would cross @p limit; returns the
- * column after it. */
-static int pair(tui *t, int x, int y, const char *label, const char *value,
-                tui_style st, int limit) {
-    int n = (int)strlen(label) + 1 + (int)strlen(value);
-
-    if (x + n > limit)
-        return x;
-    kv(t, x, y, n, label, value, st);
-    return x + n;
-}
-
 /* Case-folded substring match, so /csa finds CSAPOOL. */
 static bool match(const char *hay, const char *pat) {
     size_t n = strlen(pat);
@@ -928,36 +962,48 @@ static void order_storage(app *a) {
     qsort(a->sub_order, (size_t)n, sizeof a->sub_order[0], cmp_sub);
 }
 
-/* Bodies live with the other detail drawing; the storage view places them
- * either inside a popup or in the inspector pane. */
-static void subpool_box(tui *t, const app *a, tui_rect r, int idx);
-static void tcb_box(tui *t, const app *a, tui_rect r, int row);
-
-/* One place for the row layout: the views draw from this rect and the
- * mouse hit-tests against the same one, so a header change cannot leave a
- * click target behind.  STORAGE keeps its area tabs on the row above. */
-static tui_rect table_rect(int w, int h, int tab) {
-    int y = tab == 0 ? 5 : 3;
-
-    return (tui_rect){1, y, w - 2, h - y - 2};
-}
-
-static int table_rows(int w, int h, int tab) {
-    int n = table_rect(w, h, tab).h - 1;
-
-    return n > 0 ? n : 1;
-}
-
-static void draw_storage(tui *t, app *a) {
+/* The area's numbers on the first two rows of the detail pane.  The use
+ * percentage carries the threshold colour, and the trend graph sits beside
+ * it once five samples make a graph rather than a dot. */
+static void storage_head(tui *t, const app *a, tui_rect r) {
     const vsm_info *v = &a->info[a->sub];
-    tui_rect r = table_rect(t->w, t->h, 0);
-    tui_rect pane = {0, 0, 0, 0};
-    bool side = a->inspector && t->w >= 110;
-    char used[16], freed[16], mapped[16], total[16], pcbuf[8];
+    char used[16], freed[16], mapped[16], total[16], use[16], line[64];
+    int p = pct(v);
+    tui_style us = p < 0    ? TUI_META
+                   : p < 70 ? TUI_GOOD
+                   : p < 85 ? TUI_WARN
+                            : TUI_BAD;
+
+    if (!a->have[a->sub])
+        return;
+    human(v->used, used, sizeof used);
+    human(v->free, freed, sizeof freed);
+    human(v->foot, mapped, sizeof mapped);
+    if (has_total(v))
+        human(v->foot + v->unalloc, total, sizeof total);
+    else
+        (void)snprintf(total, sizeof total, "-");
+    (void)snprintf(line, sizeof line, "used %s  free %s", used, freed);
+    tui_printf(t, r.x, r.y, r.w, TUI_PLAIN, "%s", line);
+    (void)snprintf(line, sizeof line, "mapped %s  total %s", mapped, total);
+    tui_printf(t, r.x, r.y + 1, r.w, TUI_META, "%s", line);
+    if (p >= 0) {
+        (void)snprintf(use, sizeof use, "use %d%%", p);
+        tui_printf(t, r.x, r.y + 2, r.w, us, "%s", use);
+        if (a->ntrend[a->sub] >= 5 && r.w > 26) {
+            int n = a->ntrend[a->sub];
+            int show = n < TUI_SPARK_LEN ? n : TUI_SPARK_LEN;
+
+            tui_sparkline(t, r.x + 9, r.y + 2, a->trend[a->sub] + n - show,
+                          show, TUI_ACCENT);
+        }
+    }
+}
+
+static void draw_storage(tui *t, app *a, tui_rect r) {
     char head[24];
     tui_col cols[8];
     static const int col_of[SS_COUNT] = {0, 1, 2, 3, 4, 6};
-    int p = pct(v);
 
     order_storage(a);
     (void)memcpy(cols, a->sub == 3 ? pvt_cols : storage_cols, sizeof cols);
@@ -965,49 +1011,11 @@ static void draw_storage(tui *t, app *a) {
                    a->sub_dir < 0 ? "^" : "v");
     cols[col_of[a->sub_sort]].title = head;
     a->storage.cols = cols;
-    tui_printf(t, 1, r.y - 2, 6, a->sub == 0 ? TUI_TAB_ON : TUI_TAB_OFF,
-               " CSA ");
-    tui_printf(t, 7, r.y - 2, 6, a->sub == 1 ? TUI_TAB_ON : TUI_TAB_OFF,
-               " SQA ");
-    tui_printf(t, 13, r.y - 2, 7, a->sub == 2 ? TUI_TAB_ON : TUI_TAB_OFF,
-               " LSQA ");
-    tui_printf(t, 20, r.y - 2, 6, a->sub == 3 ? TUI_TAB_ON : TUI_TAB_OFF,
-               " PVT ");
-    if (side)
-        tui_split_h(r, r.w - 46, &r, &pane);
-
     if (!a->have[a->sub]) {
-        tui_printf(t, 1, 6, t->w - 2, TUI_BAD, "%s: %s", area_upper[a->sub],
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s: %s", area_upper[a->sub],
                    a->err[a->sub][0] ? a->err[a->sub] : "no data");
         return;
     }
-    human(v->used, used, sizeof used);
-    human(v->free, freed, sizeof freed);
-    human(v->foot, mapped, sizeof mapped);
-    if (has_total(v)) {
-        human(v->foot + v->unalloc, total, sizeof total);
-        (void)snprintf(pcbuf, sizeof pcbuf, "use %d%%", p);
-    } else {
-        (void)snprintf(total, sizeof total, "-");
-        (void)snprintf(pcbuf, sizeof pcbuf, "use -");
-    }
-    {
-        int gx = t->w - 20 - (int)strlen(pcbuf);
-        int x = 2;
-
-        x = pair(t, x, 4, "used", used, TUI_ACCENT, gx);
-        x = pair(t, x + 2, 4, "free", freed, TUI_PLAIN, gx);
-        x = pair(t, x + 2, 4, "mapped", mapped, TUI_PLAIN, gx);
-        (void)pair(t, x + 2, 4, "total", total, TUI_PLAIN, gx);
-    }
-    tui_printf(t, t->w - 19 - (int)strlen(pcbuf), 4, (int)strlen(pcbuf),
-               p < 0    ? TUI_META
-               : p < 70 ? TUI_GOOD
-               : p < 85 ? TUI_WARN
-                        : TUI_BAD,
-               "%s", pcbuf);
-    if (p >= 0)
-        tui_progress(t, t->w - 18, 4, 16, p);
     if (folded(a)) {
         a->storage.cols = pvt_fold_cols;
         a->storage.vp = a->pvt_vp;
@@ -1016,127 +1024,145 @@ static void draw_storage(tui *t, app *a) {
         tui_table_draw(t, r, &a->storage, a->sub_rows, storage_cell, nullptr,
                        a);
     }
-    if (side) {
-        if (folded(a) && a->pvt_vp.sel < a->npvt)
-            tcb_box(t, a, pane, a->pvt_vp.sel);
-        else if (!folded(a) && a->sub_rows > 0)
-            subpool_box(t, a, pane, a->sub_order[a->storage.vp.sel]);
-    }
-
-    if (a->err[a->sub][0] != '\0') {
-        footer_line(t, a->err[a->sub], TUI_BAD);
-    } else if (v->unalloc_valid) {
-        char ua[16], ul[16], note[96];
-
-        human(v->unalloc, ua, sizeof ua);
-        human(v->largest_unalloc, ul, sizeof ul);
-        (void)snprintf(note, sizeof note,
-                       "unallocated %s in %u blocks, largest %s", ua,
-                       v->unalloc_blocks, ul);
-        footer_line(t, note, TUI_META);
-    }
-    if (a->ntrend[a->sub] > 0 && t->w >= 100) {
-        int n = a->ntrend[a->sub];
-        int x = t->w - 4 - n;
-
-        tui_printf(t, x - 5, t->h - 2, 4, TUI_META, "used");
-        tui_sparkline(t, x, t->h - 2, a->trend[a->sub], n, TUI_ACCENT);
-    }
 }
 
 /** @brief An accent heading with a dim rule filling the row, stopped at the
  * panel border. */
-static void section(tui *t, int y, const char *name) {
-    int n = (int)strlen(name);
-
-    tui_printf(t, 1, y, n, TUI_ACCENT, "%s", name);
-    if (n + 2 < t->w - 1)
-        tui_fill(t, n + 2, y, t->w - n - 3, 1, '-', TUI_META);
+static bool have_sec(const app *a) {
+    switch (a->sec) {
+    case SEC_SYSTEM:
+        return a->have_sys;
+    case SEC_PAGING:
+        return a->have_page;
+    case SEC_JOBS:
+        return a->have_sys;
+    case SEC_PS:
+        return a->have_ps;
+    case SEC_FS:
+        return a->have_fs;
+    case SEC_LOG:
+        return a->log_on;
+    case SEC_STORAGE:
+        return true;
+    default:
+        return a->have[a->sub];
+    }
 }
 
-static void draw_system(tui *t, const app *a) {
+static const char *sec_err(const app *a) {
+    switch (a->sec) {
+    case SEC_SYSTEM:
+        return a->sys_err;
+    case SEC_PAGING:
+        return a->page_err;
+    case SEC_JOBS:
+        return a->sys_err;
+    case SEC_PS:
+        return a->ps.err;
+    case SEC_FS:
+        return a->fs.err;
+    case SEC_LOG:
+        return a->log_err[0] != '\0' ? a->log_err : "the console is not open";
+    default:
+        return a->err[a->sub][0] != '\0' ? a->err[a->sub] : "no data";
+    }
+}
+
+static void row(kvrow *r, const char *label, const char *value, tui_style st) {
+    (void)snprintf(r->label, sizeof r->label, "%s", label);
+    (void)snprintf(r->value, sizeof r->value, "%s", value);
+    r->st = st;
+}
+
+/* SYSTEM and PAGING are one label and one value per line.  The strings are
+ * formatted once here so the middle pane and the detail pane never disagree
+ * about what a field says. */
+static int build_rows(const app *a, kvrow *rows, int max) {
     const zsys *z = &a->sys;
-    char b1[32], b2[32];
-    int half = t->w / 2;
-
-    if (!a->have_sys) {
-        tui_printf(t, 1, 4, t->w - 2, TUI_BAD, "%s", a->sys_err);
-        return;
-    }
-    human(z->real_k * 1024, b1, sizeof b1);
-    section(t, 4, "identity");
-    kv(t, 1, 5, half - 1, "system", z->sysname, TUI_ACCENT);
-    kv(t, half, 5, t->w - half - 1, "host", z->host, TUI_PLAIN);
-    kv(t, 1, 6, half - 1, "release", z->os, TUI_PLAIN);
-    kv(t, half, 6, t->w - half - 1, "machine", z->machine, TUI_PLAIN);
-
-    section(t, 8, "ipl");
-    if (z->ipl_ok) {
-        (void)snprintf(b1, sizeof b1, "%04u-%02u-%02u", z->ipl.year,
-                       z->ipl.month, z->ipl.day);
-        (void)snprintf(b2, sizeof b2, "%02u:%02u:%02u", z->ipl.hour,
-                       z->ipl.minute, z->ipl.second);
-        kv(t, 1, 9, half - 1, "date", b1, TUI_PLAIN);
-        kv(t, half, 9, t->w - half - 1, "time", b2, TUI_PLAIN);
-    }
-
-    section(t, 11, "storage");
-    human(z->real_k * 1024, b1, sizeof b1);
-    kv(t, 1, 12, half - 1, "real", b1, TUI_PLAIN);
-    (void)snprintf(b2, sizeof b2, "%d used / %u slots", z->njobs, z->slots);
-    kv(t, half, 12, t->w - half - 1, "address spaces", b2, TUI_PLAIN);
-    if (a->info[0].unalloc_valid) {
-        human(a->info[0].unalloc, b1, sizeof b1);
-        kv(t, 1, 13, half - 1, "csa unallocated", b1, TUI_PLAIN);
-    }
-    if (a->info[3].unalloc_valid) {
-        human(a->info[3].unalloc, b1, sizeof b1);
-        kv(t, half, 13, t->w - half - 1, "pvt unallocated", b1, TUI_PLAIN);
-    }
-}
-
-static void draw_paging(tui *t, const app *a) {
     const zpage *p = &a->page;
     char b[48];
-    int half = t->w / 2;
+    int n = 0;
 
-    if (!a->have_page) {
-        tui_printf(t, 1, 4, t->w - 2, TUI_BAD, "%s", a->page_err);
-        return;
+    if (a->sec == SEC_SYSTEM) {
+        if (!a->have_sys)
+            return 0;
+        row(&rows[n++], "system", z->sysname, TUI_ACCENT);
+        row(&rows[n++], "host", z->host, TUI_PLAIN);
+        row(&rows[n++], "release", z->os, TUI_PLAIN);
+        row(&rows[n++], "machine", z->machine, TUI_PLAIN);
+        if (z->ipl_ok) {
+            (void)snprintf(b, sizeof b, "%04u-%02u-%02u %02u:%02u:%02u",
+                           z->ipl.year, z->ipl.month, z->ipl.day, z->ipl.hour,
+                           z->ipl.minute, z->ipl.second);
+        } else {
+            (void)snprintf(b, sizeof b, "-");
+        }
+        row(&rows[n++], "ipl", b, TUI_PLAIN);
+        human(z->real_k * 1024, b, sizeof b);
+        row(&rows[n++], "real", b, TUI_PLAIN);
+        (void)snprintf(b, sizeof b, "%d of %u slots", z->njobs, z->slots);
+        row(&rows[n++], "address spaces", b, TUI_PLAIN);
+        if (a->info[0].unalloc_valid) {
+            human(a->info[0].unalloc, b, sizeof b);
+            row(&rows[n++], "csa unalloc", b, TUI_PLAIN);
+        }
+        if (a->info[3].unalloc_valid) {
+            human(a->info[3].unalloc, b, sizeof b);
+            row(&rows[n++], "pvt unalloc", b, TUI_PLAIN);
+        }
+        return n;
     }
-    section(t, 4, "auxiliary storage");
-    (void)snprintf(b, sizeof b, "%08X", (unsigned int)p->asmvt);
-    kv(t, 1, 5, half - 1, "asmvt", b, TUI_META);
 
-    section(t, 7, "page data sets");
+    if (!a->have_page)
+        return 0;
+    (void)snprintf(b, sizeof b, "%08X", (unsigned int)p->asmvt);
+    row(&rows[n++], "asmvt", b, TUI_META);
     (void)snprintf(b, sizeof b, "%s%s", p->common_pds ? "yes" : "no",
                    p->common_full ? ", full" : "");
-    kv(t, 1, 8, half - 1, "common", b,
-       p->common_full  ? TUI_BAD
-       : p->common_pds ? TUI_GOOD
-                       : TUI_WARN);
+    row(&rows[n++], "common", b,
+        p->common_full  ? TUI_BAD
+        : p->common_pds ? TUI_GOOD
+                        : TUI_WARN);
     (void)snprintf(b, sizeof b, "%s%s", p->plpa_pds ? "yes" : "no",
                    p->plpa_full ? ", full" : "");
-    kv(t, half, 8, t->w - half - 1, "plpa", b,
-       p->plpa_full  ? TUI_BAD
-       : p->plpa_pds ? TUI_GOOD
-                     : TUI_WARN);
-    kv(t, 1, 9, half - 1, "local paging", p->local_paging ? "on" : "off",
-       p->local_paging ? TUI_GOOD : TUI_WARN);
+    row(&rows[n++], "plpa", b,
+        p->plpa_full  ? TUI_BAD
+        : p->plpa_pds ? TUI_GOOD
+                      : TUI_WARN);
+    row(&rows[n++], "local paging", p->local_paging ? "on" : "off",
+        p->local_paging ? TUI_GOOD : TUI_WARN);
     (void)snprintf(b, sizeof b, "%s%s", p->quick_start ? "quick" : "cold",
                    p->warm_start ? ", warm VIO" : "");
-    kv(t, half, 9, t->w - half - 1, "start", b,
-       p->quick_start || p->warm_start ? TUI_WARN : TUI_PLAIN);
-
-    section(t, 11, "vio journal");
-    kv(t, 1, 12, half - 1, "state", p->vio_journaling ? "active" : "off",
-       p->vio_journaling ? TUI_GOOD : TUI_META);
+    row(&rows[n++], "start", b,
+        p->quick_start || p->warm_start ? TUI_WARN : TUI_PLAIN);
+    row(&rows[n++], "vio", p->vio_journaling ? "active" : "off",
+        p->vio_journaling ? TUI_GOOD : TUI_META);
     (void)snprintf(b, sizeof b, "%u", p->vio_ci);
-    kv(t, half, 12, t->w - half - 1, "control intervals", b, TUI_PLAIN);
+    row(&rows[n++], "vio intervals", b, TUI_PLAIN);
+    (void)max;
+    return n;
 }
 
-static void draw_jobs(tui *t, app *a) {
-    tui_rect r = table_rect(t->w, t->h, 2);
+static void draw_rows(tui *t, app *a, tui_rect r) {
+    kvrow rows[16];
+    int n = build_rows(a, rows, 16);
+
+    if (!have_sec(a)) {
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s", sec_err(a));
+        return;
+    }
+    tui_viewport_clamp(&a->kv_vp, n, r.h);
+    for (int i = 0; i < r.h && a->kv_vp.top + i < n; i++) {
+        const kvrow *k = &rows[a->kv_vp.top + i];
+        tui_style st = a->kv_vp.top + i == a->kv_vp.sel ? TUI_TAB_ON : k->st;
+
+        tui_printf(t, r.x, r.y + i, 13, st, "%-13.13s", k->label);
+        tui_printf(t, r.x + 13, r.y + i, r.w - 13, st, "%.*s", r.w - 13,
+                   k->value);
+    }
+}
+
+static void draw_jobs(tui *t, app *a, tui_rect r) {
     char head[24];
     tui_col cols[3];
 
@@ -1163,30 +1189,37 @@ static void draw_jobs(tui *t, app *a) {
         a->jobs.cols = cols;
     }
     if (!a->have_sys) {
-        tui_printf(t, 1, 4, t->w - 2, TUI_BAD, "%s", a->sys_err);
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s", a->sys_err);
         return;
     }
     tui_table_draw(t, r, &a->jobs, a->job_rows, job_cell, nullptr, a);
-    {
-        char note[64];
+}
 
-        (void)snprintf(note, sizeof note, "%d address spaces, %u slots",
-                       a->sys.njobs, a->sys.slots);
-        footer_line(t, note, TUI_LABEL);
+/* ---- the detail pane ---- */
+
+/* One label and one value, the shape every detail view shares. */
+typedef struct field {
+    const char *k;
+    const char *v;
+    tui_style st;
+} field;
+
+static void draw_fields(tui *t, tui_rect r, const field *f, int n) {
+    for (int i = 0; i < n && i < r.h; i++) {
+        tui_printf(t, r.x, r.y + i, 11, TUI_LABEL, "%-11.11s", f[i].k);
+        if (r.w > 11)
+            tui_printf(t, r.x + 11, r.y + i, r.w - 11, f[i].st, "%.*s",
+                       r.w - 11, f[i].v);
     }
 }
 
-/** @brief Everything about the selected subpool, over the table. */
-/* One subpool, painted into whatever rectangle is handed in: the popup and
- * the inspector pane share this body. */
-static void subpool_box(tui *t, const app *a, tui_rect r, int idx) {
+/* One subpool.  The popup and the detail pane share this body. */
+static void subpool_fields(tui *t, const app *a, tui_rect r, int idx) {
     const vsm_info *v = &a->info[a->sub];
     const vsm_subpool *s = &v->sub[idx];
     char key[16], blocks[16], used[16], freed[16], mapped[16], largest[16];
-    char below[16], above[16], where[32], title[32];
-    const char *k[9];
-    const char *val[9];
-    int n = 0;
+    char below[16], above[16], where[32];
+    field f[9];
 
     human(s->used, used, sizeof used);
     human(s->free, freed, sizeof freed);
@@ -1201,48 +1234,41 @@ static void subpool_box(tui *t, const app *a, tui_rect r, int idx) {
     else
         (void)snprintf(where, sizeof where, "%08X-%08X", (unsigned int)s->lo,
                        (unsigned int)s->hi);
-    k[n] = "key", val[n++] = key;
-    k[n] = "blocks", val[n++] = blocks;
-    k[n] = "used", val[n++] = used;
-    k[n] = "below 16M", val[n++] = below;
-    k[n] = "above 16M", val[n++] = above;
-    k[n] = "free", val[n++] = freed;
-    k[n] = "mapped", val[n++] = mapped;
-    k[n] = "largest", val[n++] = largest;
-    k[n] = v->area == VSM_PVT ? "tcb" : "address", val[n++] = where;
-
-    (void)snprintf(title, sizeof title, "subpool %u", s->id);
-    tui_fill(t, r.x, r.y, r.w, r.h, ' ', TUI_PLAIN);
-    tui_box_frame(t, r.x, r.y, r.w, r.h, TUI_FRAME, title, TUI_ACCENT);
-    for (int i = 0; i < n && r.y + 2 + i < r.y + r.h - 1; i++)
-        kv(t, r.x + 2, r.y + 2 + i, r.w - 4, k[i], val[i], TUI_PLAIN);
-    if (r.h >= 4)
-        tui_printf(t, r.x + 2, r.y + r.h - 2, r.w - 4, TUI_META,
-                   "any key closes");
+    f[0] = (field){"key", key, TUI_PLAIN};
+    f[1] = (field){"blocks", blocks, TUI_PLAIN};
+    f[2] = (field){"used", used, TUI_PLAIN};
+    f[3] = (field){"below 16M", below, TUI_PLAIN};
+    f[4] = (field){"above 16M", above, TUI_PLAIN};
+    f[5] = (field){"free", freed, TUI_PLAIN};
+    f[6] = (field){"mapped", mapped, TUI_PLAIN};
+    f[7] = (field){"largest", largest, TUI_PLAIN};
+    f[8] = (field){v->area == VSM_PVT ? "tcb" : "address", where, TUI_PLAIN};
+    draw_fields(t, r, f, 9);
 }
 
 /* One folded TCB row: its totals, then the subpools that make them up. */
-static void tcb_box(tui *t, const app *a, tui_rect r, int row) {
+static void tcb_fields(tui *t, const app *a, tui_rect r, int row) {
     const vsm_info *v = &a->info[3];
     const pvt_row *p = &a->pvt[row];
-    char used[16], below[16], above[16], subs[16], title[40];
+    char used[16], below[16], above[16], subs[16], tcb[16];
+    field f[5];
     int line;
 
     human(p->used, used, sizeof used);
     human(p->below, below, sizeof below);
     human(p->above, above, sizeof above);
     (void)snprintf(subs, sizeof subs, "%u", p->nsub);
-    (void)snprintf(title, sizeof title, "TCB %08X", (unsigned int)p->tcb);
-    tui_fill(t, r.x, r.y, r.w, r.h, ' ', TUI_PLAIN);
-    tui_box_frame(t, r.x, r.y, r.w, r.h, TUI_FRAME, title, TUI_ACCENT);
-    kv(t, r.x + 2, r.y + 2, r.w - 4, "subpools", subs, TUI_PLAIN);
-    kv(t, r.x + 2, r.y + 3, r.w - 4, "used", used, TUI_PLAIN);
-    kv(t, r.x + 2, r.y + 4, r.w - 4, "below 16M", below, TUI_PLAIN);
-    kv(t, r.x + 2, r.y + 5, r.w - 4, "above 16M", above, TUI_PLAIN);
-    line = r.y + 7;
-    if (line < r.y + r.h - 1)
-        tui_printf(t, r.x + 2, line++, r.w - 4, TUI_LABEL, "subpools");
-    for (int i = 0; i < v->nsub && line < r.y + r.h - 1; i++) {
+    (void)snprintf(tcb, sizeof tcb, "%08X", (unsigned int)p->tcb);
+    f[0] = (field){"tcb", tcb, TUI_ACCENT};
+    f[1] = (field){"subpools", subs, TUI_PLAIN};
+    f[2] = (field){"used", used, TUI_PLAIN};
+    f[3] = (field){"below 16M", below, TUI_PLAIN};
+    f[4] = (field){"above 16M", above, TUI_PLAIN};
+    draw_fields(t, r, f, 5);
+    line = r.y + 6;
+    if (line < r.y + r.h)
+        tui_printf(t, r.x, line++, r.w, TUI_LABEL, "subpools");
+    for (int i = 0; i < v->nsub && line < r.y + r.h; i++) {
         const vsm_subpool *s = &v->sub[i];
         char u[16], b[16], ab[16];
 
@@ -1251,33 +1277,65 @@ static void tcb_box(tui *t, const app *a, tui_rect r, int row) {
         human(s->used, u, sizeof u);
         human(s->below, b, sizeof b);
         human(s->above, ab, sizeof ab);
-        tui_printf(t, r.x + 2, line++, r.w - 4, TUI_PLAIN, "%2u %8s %s%s",
-                   s->id, u, b[0] == '0' ? "" : "<16M ",
-                   ab[0] == '0' ? "" : ">16M");
+        tui_printf(t, r.x, line++, r.w, TUI_PLAIN, "%2u %8s %s%s", s->id, u,
+                   b[0] == '0' ? "" : "<16M ", ab[0] == '0' ? "" : ">16M");
     }
-    if (r.h >= 4)
-        tui_printf(t, r.x + 2, r.y + r.h - 2, r.w - 4, TUI_META,
-                   "any key closes");
 }
 
 static void draw_popup(tui *t, app *a) {
     tui_rect r = {(t->w - 46) / 2, (t->h - 13) / 2, 46, 13};
     const vsm_info *v = &a->info[a->sub];
+    char title[32];
 
     if (r.x < 0)
         r.x = 0;
     if (r.y < 0)
         r.y = 0;
     if (a->tcb_popup) {
-        if (a->pvt_vp.sel < a->npvt)
-            tcb_box(t, a, r, a->pvt_vp.sel);
+        if (a->pvt_vp.sel >= a->npvt)
+            return;
+        (void)snprintf(title, sizeof title, "TCB %08X",
+                       (unsigned int)a->pvt[a->pvt_vp.sel].tcb);
+        tui_fill(t, r.x, r.y, r.w, r.h, ' ', TUI_PLAIN);
+        tui_box_frame(t, r.x, r.y, r.w, r.h, TUI_FRAME, title, TUI_ACCENT);
+        tcb_fields(t, a, tui_inset(r, 2, 2), a->pvt_vp.sel);
     } else if (v->nsub > 0) {
-        subpool_box(t, a, r, a->sub_order[a->storage.vp.sel]);
+        (void)snprintf(title, sizeof title, "subpool %u",
+                       v->sub[a->sub_order[a->storage.vp.sel]].id);
+        tui_fill(t, r.x, r.y, r.w, r.h, ' ', TUI_PLAIN);
+        tui_box_frame(t, r.x, r.y, r.w, r.h, TUI_FRAME, title, TUI_ACCENT);
+        subpool_fields(t, a, tui_inset(r, 2, 2),
+                       a->sub_order[a->storage.vp.sel]);
+    } else {
+        return;
     }
+    if (r.h >= 4)
+        tui_printf(t, r.x + 2, r.y + r.h - 2, r.w - 4, TUI_META,
+                   "any key closes");
 }
 
 static void draw_help(tui *t) {
     tui_keymap_help(t, keymap, KEYMAP_COUNT, "keys");
+}
+
+/* Switch section, and do what that section costs to open: a USS read, or
+ * opening the console.  tab and sub are derived, so the collector and the
+ * sort/filter code keep working on the area they always did. */
+static void set_sec(app *a, int sec) {
+    a->sec = sec;
+    a->tab = sec_tab[sec];
+    a->sub = sec_sub[sec];
+    if (sec <= SEC_PVT)
+        a->sto_open = true; /* a digit or a command reveals its group */
+    if (sec == SEC_PS)
+        a->have_ps = uss_ps_read(&a->ps);
+    else if (sec == SEC_FS)
+        a->have_fs = uss_fs_read(&a->fs);
+    else if (sec == SEC_LOG) {
+        if (!a->log_on)
+            log_start(a);
+        log_poll(a);
+    }
 }
 
 /* A filter edit re-runs the orders, because every reader indexes through
@@ -1298,6 +1356,7 @@ static void run_command(app *a, const char *cmd) {
     char c[32];
     char *p = c;
     size_t n;
+    int sec = -1;
 
     (void)snprintf(c, sizeof c, "%s", cmd);
     for (char *q = c; *q != '\0'; q++)
@@ -1308,44 +1367,39 @@ static void run_command(app *a, const char *cmd) {
     while (n > 0 && p[n - 1] == ' ')
         p[--n] = '\0';
 
-    if (strcmp(p, "csa") == 0 || strcmp(p, "sqa") == 0 ||
-        strcmp(p, "lsqa") == 0 || strcmp(p, "pvt") == 0) {
-        a->tab = 0;
-        if (p[0] == 'c')
-            a->sub = 0;
-        else if (p[0] == 'l')
-            a->sub = 2;
-        else if (p[0] == 'p')
-            a->sub = 3;
-        else
-            a->sub = 1;
-    } else if (strcmp(p, "sys") == 0) {
-        a->tab = 1;
-    } else if (strcmp(p, "jobs") == 0 || strcmp(p, "da") == 0) {
-        a->tab = 2;
-    } else if (strcmp(p, "page") == 0) {
-        a->tab = 3;
-    } else if (strcmp(p, "ps") == 0) {
-        a->tab = 4;
-        a->have_ps = uss_ps_read(&a->ps);
-    } else if (strcmp(p, "fs") == 0) {
-        a->tab = 5;
-        a->have_fs = uss_fs_read(&a->fs);
-    } else if (strcmp(p, "fold") == 0) {
-        a->tab = 0;
-        a->sub = 3;
+    if (strcmp(p, "csa") == 0)
+        sec = SEC_CSA;
+    else if (strcmp(p, "sqa") == 0)
+        sec = SEC_SQA;
+    else if (strcmp(p, "lsqa") == 0)
+        sec = SEC_LSQA;
+    else if (strcmp(p, "pvt") == 0)
+        sec = SEC_PVT;
+    else if (strcmp(p, "sys") == 0 || strcmp(p, "system") == 0)
+        sec = SEC_SYSTEM;
+    else if (strcmp(p, "jobs") == 0 || strcmp(p, "da") == 0)
+        sec = SEC_JOBS;
+    else if (strcmp(p, "page") == 0 || strcmp(p, "paging") == 0)
+        sec = SEC_PAGING;
+    else if (strcmp(p, "ps") == 0)
+        sec = SEC_PS;
+    else if (strcmp(p, "fs") == 0)
+        sec = SEC_FS;
+    else if (strcmp(p, "log") == 0 || strcmp(p, "console") == 0)
+        sec = SEC_LOG;
+    else if (strcmp(p, "fold") == 0) {
+        set_sec(a, SEC_PVT);
         a->pvt_fold = !a->pvt_fold;
-    } else if (strcmp(p, "log") == 0) {
-        a->tab = 6;
-        if (!a->log_on)
-            log_start(a);
-        log_poll(a);
     } else if (strcmp(p, "pause") == 0) {
         a->paused = !a->paused;
     } else if (strcmp(p, "help") == 0) {
         a->help = true;
     } else if (strcmp(p, "quit") == 0 || strcmp(p, "q") == 0) {
         a->tapp->quit = true;
+    }
+    if (sec >= 0) {
+        set_sec(a, sec);
+        a->pane = 1;
     }
 }
 
@@ -1432,32 +1486,20 @@ static void fs_cell(void *ctx, int row, int col, char *buf, size_t len) {
     }
 }
 
-static void draw_ps(tui *t, app *a) {
-    tui_rect r = table_rect(t->w, t->h, 4);
-    char note[64];
-
+static void draw_ps(tui *t, app *a, tui_rect r) {
     if (!a->have_ps) {
-        tui_printf(t, 1, 4, t->w - 2, TUI_BAD, "%s", a->ps.err);
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s", a->ps.err);
         return;
     }
     tui_table_draw(t, r, &a->pst, a->ps.nproc, ps_cell, nullptr, a);
-    (void)snprintf(note, sizeof note, "%d processes%s", a->ps.nproc,
-                   a->ps.truncated ? ", more not shown" : "");
-    footer_line(t, note, TUI_LABEL);
 }
 
-static void draw_fs(tui *t, app *a) {
-    tui_rect r = table_rect(t->w, t->h, 5);
-    char note[96];
-
+static void draw_fs(tui *t, app *a, tui_rect r) {
     if (!a->have_fs) {
-        tui_printf(t, 1, 4, t->w - 2, TUI_BAD, "%s", a->fs.err);
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s", a->fs.err);
         return;
     }
     tui_table_draw(t, r, &a->fst, a->fs.nfs, fs_cell, nullptr, a);
-    (void)snprintf(note, sizeof note, "%d file systems%s", a->fs.nfs,
-                   a->fs.truncated ? ", more not shown" : "");
-    footer_line(t, note, TUI_LABEL);
 }
 
 /* ---- the console log ---- */
@@ -1583,133 +1625,382 @@ static void log_poll(app *a) {
     }
 }
 
-static void draw_log(tui *t, app *a) {
-    tui_rect r = table_rect(t->w, t->h, 6);
-    int rows = table_rows(t->w, t->h, 6);
-    char note[64];
-
+static void draw_log(tui *t, app *a, tui_rect r) {
     if (!a->log_on) {
-        tui_printf(t, 1, 4, t->w - 2, TUI_BAD, "%s",
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s",
                    a->log_err[0] != '\0' ? a->log_err
                                          : "the console is not open");
         return;
     }
-    tui_viewport_clamp(&a->log_vp, a->nlog, rows - 1);
-    for (int i = 0; i < rows - 1 && a->log_vp.top + i < a->nlog; i++) {
+    tui_viewport_clamp(&a->log_vp, a->nlog, r.h);
+    for (int i = 0; i < r.h && a->log_vp.top + i < a->nlog; i++) {
         int line = a->log_vp.top + i;
 
-        tui_printf(t, r.x, r.y + 1 + i, r.w,
+        tui_printf(t, r.x, r.y + i, r.w,
                    line == a->log_vp.sel ? TUI_TAB_ON : TUI_PLAIN, "%s",
                    log_at(a, line));
     }
-    (void)snprintf(note, sizeof note, "%d messages%s", a->nlog,
-                   a->nlog >= LOG_LINES ? ", oldest dropped" : "");
-    footer_line(t, note, TUI_LABEL);
 }
 
-/** @brief The right half of the status line: what is under the cursor. */
-static void detail(app *a, char *buf, size_t len) {
-    if (a->paused) {
-        (void)snprintf(buf, len, "PAUSED");
-    } else if (folded(a) && a->pvt_vp.sel < a->npvt) {
-        const pvt_row *p = &a->pvt[a->pvt_vp.sel];
-        char u[16];
+static void kv_detail(tui *t, const app *a, tui_rect r) {
+    kvrow rows[16];
+    int n = build_rows(a, rows, 16);
+    int i = a->kv_vp.sel;
 
-        human(p->used, u, sizeof u);
-        (void)snprintf(buf, len, "TCB %08X  %u subpools  %s",
-                       (unsigned int)p->tcb, p->nsub, u);
-    } else if (a->tab == 0 && a->have[a->sub] && a->sub_rows > 0) {
-        const vsm_info *v = &a->info[a->sub];
-        const vsm_subpool *sp = &v->sub[a->sub_order[vp_of(a)->sel]];
+    if (!have_sec(a)) {
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s", sec_err(a));
+        return;
+    }
+    if (n == 0)
+        return;
+    if (i >= n)
+        i = n - 1;
+    tui_printf(t, r.x, r.y, r.w, TUI_LABEL, "%s", rows[i].label);
+    tui_printf(t, r.x, r.y + 1, r.w, rows[i].st, "%.*s", r.w, rows[i].value);
+    tui_printf(t, r.x, r.y + 3, r.w, TUI_META, "%d of %d", i + 1, n);
+}
 
-        if (a->sub == 3)
-            (void)snprintf(buf, len, "sp %u  tcb %08X", sp->id,
-                           (unsigned int)sp->tcb);
-        else if (sp->blocks == 0)
-            (void)snprintf(buf, len, "sp %u  empty", sp->id);
-        else
-            (void)snprintf(buf, len, "sp %u  %08X-%08X", sp->id,
-                           (unsigned int)sp->lo, (unsigned int)sp->hi);
-    } else if (a->tab == 2 && a->have_sys && a->job_rows > 0) {
-        const zjob *j = &a->sys.job[a->job_order[a->jobs.vp.sel]];
+static void job_detail(tui *t, const app *a, tui_rect r) {
+    const zjob *j;
+    char asid[16], ascb[16], of[32];
+    field f[4];
 
-        (void)snprintf(buf, len, "asid %u  %s", j->asid, j->name);
-    } else if (a->tab == 4 && a->have_ps && a->ps.nproc > 0) {
-        const uss_proc *p = &a->ps.proc[a->pst.vp.sel];
+    if (!a->have_sys || a->job_rows == 0) {
+        tui_printf(t, r.x, r.y, r.w, a->have_sys ? TUI_META : TUI_BAD, "%s",
+                   a->have_sys ? "no address space matches" : a->sys_err);
+        return;
+    }
+    j = &a->sys.job[a->job_order[a->jobs.vp.sel]];
+    (void)snprintf(asid, sizeof asid, "%u", j->asid);
+    (void)snprintf(ascb, sizeof ascb, "%08X", (unsigned int)j->ascb);
+    (void)snprintf(of, sizeof of, "%d of %d", a->jobs.vp.sel + 1, a->job_rows);
+    f[0] = (field){"job", j->name, TUI_ACCENT};
+    f[1] = (field){"asid", asid, TUI_PLAIN};
+    f[2] = (field){"ascb", ascb, TUI_PLAIN};
+    f[3] = (field){"position", of, TUI_META};
+    draw_fields(t, r, f, 4);
+}
 
-        (void)snprintf(buf, len, "pid %d  uid %d  %s", p->pid, p->uid, p->cmd);
-    } else if (a->tab == 5 && a->have_fs && a->fs.nfs > 0) {
-        const uss_fs *f = &a->fs.fs[a->fst.vp.sel];
+static void ps_detail(tui *t, const app *a, tui_rect r) {
+    const uss_proc *p;
+    char pid[16], ppid[16], uid[16], st[16], cpu[24];
+    field f[8];
 
-        if (f->ok)
-            (void)snprintf(buf, len, "%s  %llu%% used", f->mount,
-                           (unsigned long long)(f->pct < 0 ? 0 : f->pct));
-        else
-            (void)snprintf(buf, len, "%s  statvfs errno %d", f->mount, f->eno);
-    } else {
-        buf[0] = '\0';
+    if (!a->have_ps || a->ps.nproc == 0) {
+        tui_printf(t, r.x, r.y, r.w, a->have_ps ? TUI_META : TUI_BAD, "%s",
+                   a->have_ps ? "no process" : a->ps.err);
+        return;
+    }
+    p = &a->ps.proc[a->pst.vp.sel];
+    (void)snprintf(pid, sizeof pid, "%d", p->pid);
+    (void)snprintf(ppid, sizeof ppid, "%d", p->ppid);
+    (void)snprintf(uid, sizeof uid, "%d", p->uid);
+    (void)snprintf(st, sizeof st, "%c%s", p->st, p->swapped ? " swapped" : "");
+    (void)snprintf(cpu, sizeof cpu, "%lu ms", p->cpu_ms);
+    f[0] = (field){"command", p->cmd, TUI_ACCENT};
+    f[1] = (field){"pid", pid, TUI_PLAIN};
+    f[2] = (field){"parent", ppid, TUI_PLAIN};
+    f[3] = (field){"uid", uid, TUI_PLAIN};
+    f[4] = (field){"state", st, TUI_PLAIN};
+    f[5] = (field){"cpu", cpu, TUI_PLAIN};
+    f[6] = (field){"tty", p->tty[0] != '\0' ? p->tty : "-", TUI_PLAIN};
+    draw_fields(t, r, f, 7);
+}
+
+static void fs_detail(tui *t, const app *a, tui_rect r) {
+    const uss_fs *fs;
+    char size[24], freed[24], use[16], mode[32];
+    field f[7];
+
+    if (!a->have_fs || a->fs.nfs == 0) {
+        tui_printf(t, r.x, r.y, r.w, a->have_fs ? TUI_META : TUI_BAD, "%s",
+                   a->have_fs ? "no file system" : a->fs.err);
+        return;
+    }
+    fs = &a->fs.fs[a->fst.vp.sel];
+    human(fs->kb_total * 1024, size, sizeof size);
+    human(fs->kb_free * 1024, freed, sizeof freed);
+    (void)snprintf(use, sizeof use, "%d%%", fs->pct);
+    (void)snprintf(mode, sizeof mode, "%s",
+                   fs->ok ? (fs->rdonly ? "read only" : "read/write")
+                          : "statvfs failed");
+    f[0] = (field){"mount", fs->mount, TUI_ACCENT};
+    f[1] = (field){"type", fs->type, TUI_PLAIN};
+    f[2] = (field){"data set", fs->fsname, TUI_PLAIN};
+    f[3] = (field){"size", fs->ok ? size : "-", TUI_PLAIN};
+    f[4] = (field){"free", fs->ok ? freed : "-", TUI_PLAIN};
+    f[5] = (field){"used", fs->ok ? use : "-", TUI_PLAIN};
+    f[6] = (field){"mode", mode, fs->ok ? TUI_PLAIN : TUI_BAD};
+    draw_fields(t, r, f, 7);
+}
+
+static void log_detail(tui *t, const app *a, tui_rect r) {
+    char n[32];
+
+    if (!a->log_on) {
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s",
+                   a->log_err[0] != '\0' ? a->log_err : "closed");
+        return;
+    }
+    if (a->nlog == 0) {
+        tui_printf(t, r.x, r.y, r.w, TUI_META, "no messages yet");
+        return;
+    }
+    (void)snprintf(n, sizeof n, "%d of %d", a->log_vp.sel + 1, a->nlog);
+    tui_printf(t, r.x, r.y, r.w, TUI_META, "%s", n);
+    tui_printf(t, r.x, r.y + 2, r.w, TUI_PLAIN, "%s", log_at(a, a->log_vp.sel));
+    if (a->nlog >= LOG_LINES)
+        tui_printf(t, r.x, r.y + 4, r.w, TUI_META, "oldest dropped");
+}
+
+static void storage_detail(tui *t, const app *a, tui_rect r) {
+    if (!a->have[a->sub]) {
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s", sec_err(a));
+        return;
+    }
+    if (folded(a)) {
+        if (a->pvt_vp.sel < a->npvt)
+            tcb_fields(t, a, r, a->pvt_vp.sel);
+        return;
+    }
+    storage_head(t, a, r);
+    if (a->sub_rows > 0 && r.h > 5)
+        subpool_fields(t, a, (tui_rect){r.x, r.y + 4, r.w, r.h - 4},
+                       a->sub_order[a->storage.vp.sel]);
+}
+
+/* What the four areas add up to, on the group row's detail side. */
+static void overview_detail(tui *t, const app *a, tui_rect r) {
+    uint64_t used = 0, freed = 0;
+    int areas = 0, subs = 0;
+    char u[16], f[16], a_n[8], s[8];
+    field fs[4];
+
+    for (int i = 0; i < 4; i++) {
+        if (!a->have[i])
+            continue;
+        used += a->info[i].used;
+        freed += a->info[i].free;
+        subs += a->info[i].nsub;
+        areas++;
+    }
+    human(used, u, sizeof u);
+    human(freed, f, sizeof f);
+    (void)snprintf(a_n, sizeof a_n, "%d of 4", areas);
+    (void)snprintf(s, sizeof s, "%d", subs);
+    fs[0] = (field){"areas", a_n, TUI_PLAIN};
+    fs[1] = (field){"used", u, TUI_PLAIN};
+    fs[2] = (field){"free", f, TUI_PLAIN};
+    fs[3] = (field){"subpools", s, TUI_META};
+    draw_fields(t, r, fs, 4);
+}
+
+static void detail_pane(tui *t, const app *a, tui_rect r) {
+    if (a->sec == SEC_STORAGE)
+        overview_detail(t, a, r);
+    else if (a->sec <= SEC_PVT)
+        storage_detail(t, a, r);
+    else if (a->sec == SEC_SYSTEM || a->sec == SEC_PAGING)
+        kv_detail(t, a, r);
+    else if (a->sec == SEC_JOBS)
+        job_detail(t, a, r);
+    else if (a->sec == SEC_PS)
+        ps_detail(t, a, r);
+    else if (a->sec == SEC_FS)
+        fs_detail(t, a, r);
+    else
+        log_detail(t, a, r);
+}
+
+/* ---- the panes ---- */
+
+/* The group's own list: the four areas, one row each, so opening STORAGE
+ * says what it holds before you descend into a subpool list. */
+static void draw_overview(tui *t, app *a, tui_rect r) {
+    for (int i = 0; i < 4 && i < r.h; i++) {
+        const vsm_info *v = &a->info[i];
+        char used[16] = "-", freed[16] = "-", use[8] = "-";
+        bool on = a->kv_vp.sel == i && a->pane == 1;
+
+        if (a->have[i]) {
+            human(v->used, used, sizeof used);
+            human(v->free, freed, sizeof freed);
+            (void)snprintf(use, sizeof use, "%d%%", pct(v));
+        }
+        tui_printf(t, r.x, r.y + i, r.w, on ? TUI_TAB_ON : TUI_PLAIN,
+                   "%-6s %9s %9s %4s", sec_names[i], used, freed, use);
     }
 }
 
-static void view(void *model, tui *t) {
-    static const char *const title[7] = {
-        "STORAGE",   "SYSTEM",       "JOBS",    "PAGING",
-        "PROCESSES", "FILE SYSTEMS", "CONSOLE",
+static void draw_middle(tui *t, app *a, tui_rect r) {
+    if (a->sec == SEC_STORAGE)
+        draw_overview(t, a, r);
+    else if (a->sec <= SEC_PVT)
+        draw_storage(t, a, r);
+    else if (a->sec == SEC_JOBS)
+        draw_jobs(t, a, r);
+    else if (a->sec == SEC_PS)
+        draw_ps(t, a, r);
+    else if (a->sec == SEC_FS)
+        draw_fs(t, a, r);
+    else if (a->sec == SEC_LOG)
+        draw_log(t, a, r);
+    else
+        draw_rows(t, a, r);
+}
+
+/* STORAGE is a group its four areas fold under; the rest sit flat,
+ * because they are objects rather than areas.  One row table, so the
+ * highlight, the keys and the mouse all walk the same list. */
+typedef struct secrow {
+    const char *name;
+    int sec; /**< SEC_COUNT for nothing; the group is SEC_STORAGE */
+    int depth;
+    int num;  /* the menu number: 1..9 for a top-level row */
+    char sub; /* 'a'.. under that number, 0 when the row is top level */
+} secrow;
+
+/* A row's code comes from where it sits, not from the section: storage is
+ * 1, its four areas are 1a..1d, and the flat sections follow with 2..7.
+ * The key handler walks this same list, so a code on screen is a code that
+ * moves. */
+static int sec_rows(const app *a, secrow *rows, int max) {
+    static const char *const flat[] = {
+        "system", "jobs", "paging", "processes", "file systems", "console",
     };
+    static const int flat_sec[] = {
+        SEC_SYSTEM, SEC_JOBS, SEC_PAGING, SEC_PS, SEC_FS, SEC_LOG,
+    };
+    int n = 0, top = 0;
+
+    if (n < max)
+        rows[n++] = (secrow){"storage", SEC_STORAGE, 0, ++top, 0};
+    if (a->sto_open)
+        for (int i = 0; i < 4 && n < max; i++)
+            rows[n++] = (secrow){sec_names[i], i, 1, top, (char)('a' + i)};
+    for (int i = 0; i < (int)(sizeof flat / sizeof flat[0]) && n < max; i++)
+        rows[n++] = (secrow){flat[i], flat_sec[i], 0, ++top, 0};
+    return n;
+}
+
+static int sec_index(const app *a) {
+    secrow rows[SEC_COUNT + 1];
+    int n = sec_rows(a, rows, SEC_COUNT + 1);
+
+    for (int i = 0; i < n; i++)
+        if (rows[i].sec == a->sec)
+            return i;
+    return 0;
+}
+
+/* Up and down walk the rows on screen, not the sections, so a folded group
+ * costs one key press instead of four. */
+static void sec_step(app *a, int d) {
+    secrow rows[SEC_COUNT + 1];
+    int n = sec_rows(a, rows, SEC_COUNT + 1);
+    int i = (sec_index(a) + d + n) % n;
+
+    set_sec(a, rows[i].sec);
+}
+
+static void draw_sections(tui *t, app *a, tui_rect r) {
+    secrow rows[SEC_COUNT + 1];
+    int n = sec_rows(a, rows, SEC_COUNT + 1);
+
+    a->sec_vp.sel = sec_index(a);
+    tui_viewport_clamp(&a->sec_vp, n, r.h);
+    for (int i = a->sec_vp.top; i < n && i < a->sec_vp.top + r.h; i++) {
+        bool on = a->sec == rows[i].sec && a->pane == 0;
+        int y = r.y + (i - a->sec_vp.top);
+        int x = r.x + rows[i].depth * 2 + 3;
+        int w = r.w - rows[i].depth * 2 - 3;
+        char code[8];
+
+        if (rows[i].sub != 0)
+            (void)snprintf(code, sizeof code, "%d%c", rows[i].num, rows[i].sub);
+        else
+            (void)snprintf(code, sizeof code, "%d", rows[i].num);
+        tui_printf(t, r.x + rows[i].depth * 2, y, 3, on ? TUI_TAB_ON : TUI_META,
+                   "%s", code);
+        if (rows[i].sec == SEC_STORAGE)
+            tui_printf(t, x, y, w, on ? TUI_TAB_ON : TUI_ACCENT, "%s %s",
+                       a->sto_open ? "-" : "+", rows[i].name);
+        else
+            tui_printf(t, x, y, w, on ? TUI_TAB_ON : TUI_PLAIN, "%s",
+                       rows[i].name);
+    }
+}
+
+static void box(tui *t, tui_rect r, const char *title, bool on) {
+    tui_box_frame(t, r.x, r.y, r.w, r.h, on ? TUI_ACCENT : TUI_FRAME, title,
+                  on ? TUI_ACCENT : TUI_LABEL);
+}
+
+/* The status bar's right side: where the cursor is.  The detail pane
+ * carries the rest, so this stays one line. */
+static void status_right(const app *a, char *buf, size_t len) {
+    if (a->paused)
+        (void)snprintf(buf, len, "PAUSED");
+    else if (a->pane == 0)
+        (void)snprintf(buf, len, "sections");
+    else
+        (void)snprintf(buf, len, "%s %d", sec_names[a->sec], vrows(a));
+}
+
+static void view(void *model, tui *t) {
     app *a = model;
-    char right[48];
+    panes p = panes_of(t->w, t->h);
+    tui_rect body;
+    char right_text[48];
 
     tui_clear(t);
     draw_header(t, a);
-    draw_tabs(t, a);
-    /* The tables draw a clamped copy, so the model's selection is brought
-     * into range here, before the detail lines read it. */
-    tui_viewport_clamp(&a->storage.vp, a->info[a->sub].nsub,
-                       table_rows(t->w, t->h, 0));
-    tui_viewport_clamp(&a->jobs.vp, a->sys.njobs, table_rows(t->w, t->h, 2));
-    tui_viewport_clamp(&a->pst.vp, a->ps.nproc, table_rows(t->w, t->h, 4));
-    tui_viewport_clamp(&a->fst.vp, a->fs.nfs, table_rows(t->w, t->h, 5));
-    tui_viewport_clamp(&a->log_vp, a->nlog, table_rows(t->w, t->h, 6));
-    tui_viewport_clamp(&a->pvt_vp, a->npvt, table_rows(t->w, t->h, 0));
-    if (t->w >= 70 && t->h >= 16)
-        tui_box_frame(t, 0, 2, t->w, t->h - 3, TUI_FRAME, title[a->tab],
-                      TUI_ACCENT);
+    if (t->w < 60 || t->h < 16) {
+        tui_printf(t, 1, 3, 0, TUI_BAD, "terminal too small: need 60x16");
+        tui_statusbar(t, nullptr, "");
+        return;
+    }
+    body = pane_body(p.mid);
+    /* Every selection is clamped before the detail pane reads it. */
+    tui_viewport_clamp(&a->storage.vp, a->info[a->sub].nsub, body.h);
+    tui_viewport_clamp(&a->pvt_vp, a->npvt, body.h);
+    tui_viewport_clamp(&a->jobs.vp, a->job_rows, body.h);
+    tui_viewport_clamp(&a->pst.vp, a->ps.nproc, body.h);
+    tui_viewport_clamp(&a->fst.vp, a->fs.nfs, body.h);
+    tui_viewport_clamp(&a->log_vp, a->nlog, body.h);
+    tui_viewport_clamp(&a->kv_vp, vrows(a), body.h);
 
-    if (t->w < 70 || t->h < 16) {
-        tui_printf(t, 1, 3, 0, TUI_BAD, "terminal too small: need 70x16");
-    } else if (a->tab == 0) {
-        draw_storage(t, a);
-    } else if (a->tab == 1) {
-        draw_system(t, a);
-    } else if (a->tab == 2) {
-        draw_jobs(t, a);
-    } else if (a->tab == 4) {
-        draw_ps(t, a);
-    } else if (a->tab == 5) {
-        draw_fs(t, a);
-    } else if (a->tab == 6) {
-        draw_log(t, a);
-    } else {
-        draw_paging(t, a);
+    box(t, p.left, "SECTIONS", a->pane == 0);
+    draw_sections(t, a, pane_body(p.left));
+    box(t, p.mid, sec_names[a->sec], a->pane == 1);
+    draw_middle(t, a, body);
+    if (p.side) {
+        box(t, p.right, "DETAIL", false);
+        detail_pane(t, a, pane_body(p.right));
     }
     if (a->popup)
         draw_popup(t, a);
     if (a->help)
         draw_help(t);
-    detail(a, right, sizeof right);
-    tui_statusbar(t, nullptr, right);
+    status_right(a, right_text, sizeof right_text);
     if (a->filtering) {
-        tui_put(t, 0, t->h - 1, "/", 1, TUI_KEYCAP);
-        tui_input_draw(t, (tui_rect){1, t->h - 1, t->w - 1, 1}, &a->fin,
-                       TUI_BAR);
-    } else if (a->commanding) {
-        tui_put(t, 0, t->h - 1, ":", 1, TUI_KEYCAP);
-        tui_input_draw(t, (tui_rect){1, t->h - 1, t->w - 1, 1}, &a->cin,
+        tui_put(t, 0, t->h - 2, "/", 1, TUI_KEYCAP);
+        tui_input_draw(t, (tui_rect){1, t->h - 2, t->w - 1, 1}, &a->fin,
                        TUI_BAR);
     } else {
-        tui_keymap_footer(t, 0, t->h - 1, t->w - 20, keymap, KEYMAP_COUNT,
-                          a->tab);
+        int n = (int)strlen(right_text);
+
+        tui_fill(t, 0, t->h - 2, t->w, 1, ' ', TUI_BAR);
+        tui_keymap_footer(t, 0, t->h - 2, t->w - 20, keymap, KEYMAP_COUNT,
+                          a->sec);
+        if (n > 0)
+            tui_printf(t, t->w - 1 - n, t->h - 2, n, TUI_PLAIN, "%s",
+                       right_text);
     }
+    /* The command line stays on the last row whether it has focus or not. */
+    tui_fill(t, 0, t->h - 1, t->w, 1, ' ', TUI_BAR);
+    tui_put(t, 0, t->h - 1, ":", 1, TUI_KEYCAP);
+    tui_input_draw(t, (tui_rect){1, t->h - 1, t->w - 1, 1}, &a->cin, TUI_BAR);
 }
 
 static bool parse_areas(const char *s, unsigned int *mask) {
@@ -1755,52 +2046,70 @@ static void usage(FILE *f) {
 }
 
 static void wheel(app *a, int dir, int height) {
-    if (a->tab == 0 || a->tab == 2 || a->tab == 6)
-        tui_viewport_move(vp_of(a), dir, vrows(a), height);
+    tui_viewport_move(vp_of(a), dir, vrows(a), height);
 }
 
-/** @brief Tabs, sub-tabs, table rows and the wheel. */
+/** @brief A section, an object, the wheel. */
 static bool mouse_event(tui_app *ui, const tui_msg *m) {
     app *a = ui->model;
     const tui_mouse *mo = &m->mouse;
-    tui_rect r = table_rect(m->w, m->h, a->tab);
-    int idx, row;
+    panes p = panes_of(m->w, m->h);
+    tui_rect body;
+    int row;
 
     if (mo->button == 64 || mo->button == 65) {
-        wheel(a, mo->button == 64 ? -1 : 1, table_rows(m->w, m->h, a->tab));
+        int dir = mo->button == 64 ? -1 : 1;
+
+        if (tui_rect_hit(p.mid, mo->x, mo->y)) {
+            a->pane = 1;
+            wheel(a, dir, pane_body(p.mid).h);
+        } else if (tui_rect_hit(p.left, mo->x, mo->y)) {
+            secrow rows[SEC_COUNT + 1];
+            int n = sec_rows(a, rows, SEC_COUNT + 1);
+
+            tui_viewport_move(&a->sec_vp, dir, n, pane_body(p.left).h);
+            if (a->sec_vp.sel < n)
+                set_sec(a, rows[a->sec_vp.sel].sec);
+        }
         return true;
     }
     if (mo->release || mo->button != 0)
         return false;
-    if (mo->y == 1) {
-        idx = tui_tabs_hit(mo->x, tab_labels, 7);
-        if (idx < 0)
-            return false;
-        a->tab = idx;
+    if (mo->y == m->h - 1) {
+        a->filtering = false;
+        a->commanding = true;
+        a->cin.focus = true;
         return true;
     }
-    if (a->tab == 0 && mo->y == r.y - 2) {
-        /* The drawn labels, without their trailing space. */
-        static const tui_rect area[4] = {
-            {1, 0, 5, 1}, {7, 0, 5, 1}, {13, 0, 6, 1}, {20, 0, 5, 1}};
+    /* A click on the panes takes the keys back from the command line. */
+    a->commanding = false;
+    a->cin.focus = false;
+    if (tui_rect_hit(p.left, mo->x, mo->y)) {
+        secrow rows[SEC_COUNT + 1];
+        int n = sec_rows(a, rows, SEC_COUNT + 1);
+        int i = a->sec_vp.top + (mo->y - pane_body(p.left).y);
 
-        for (int i = 0; i < 4; i++)
-            if (tui_rect_hit((tui_rect){area[i].x, area[i].y + r.y - 2,
-                                        area[i].w, area[i].h},
-                             mo->x, mo->y)) {
-                a->sub = i;
-                return true;
-            }
-        return false;
-    }
-    if (!tui_rect_hit(r, mo->x, mo->y) || mo->y == r.y)
-        return false;
-    row = vp_of(a)->top + (mo->y - r.y - 1);
-    if (row < vrows(a)) {
-        vp_of(a)->sel = row;
+        if (i < 0 || i >= n)
+            return false;
+        a->pane = 0;
+        set_sec(a, rows[i].sec);
         return true;
     }
-    return false;
+    if (!tui_rect_hit(p.mid, mo->x, mo->y))
+        return false;
+    a->pane = 1;
+    body = pane_body(p.mid);
+    /* The tables draw a header row; the field lists do not. */
+    row = a->sec <= SEC_PVT || a->sec == SEC_JOBS || a->sec == SEC_PS ||
+                  a->sec == SEC_FS
+              ? 1
+              : 0;
+    if (mo->y < body.y + row)
+        return true;
+    row = vp_of(a)->top + (mo->y - body.y - row);
+    if (row < vrows(a))
+        vp_of(a)->sel = row;
+    return true;
 }
 
 static bool update(tui_app *ui, const tui_msg *m) {
@@ -1844,9 +2153,12 @@ static bool update(tui_app *ui, const tui_msg *m) {
             a->filtering = false;
             a->commanding = false;
         } else if (m->key == '\r' || m->key == '\n') {
-            if (a->commanding)
+            if (a->commanding) {
                 run_command(a, a->cin.buf);
-            a->cin = (tui_input){};
+                a->cin.focus = false; /* the text stays, the keys come back */
+            } else {
+                a->fin = (tui_input){};
+            }
             a->filtering = false;
             a->commanding = false;
         } else {
@@ -1882,12 +2194,8 @@ static bool update(tui_app *ui, const tui_msg *m) {
         a->paused = !a->paused;
         return true;
     }
-    if (m->key == 't' && a->tab == 0 && a->sub == 3) {
+    if (m->key == 't' && a->sec == SEC_PVT) {
         a->pvt_fold = !a->pvt_fold;
-        return true;
-    }
-    if (m->key == 'i') {
-        a->inspector = !a->inspector;
         return true;
     }
     if (m->key == 'r') {
@@ -1905,39 +2213,62 @@ static bool update(tui_app *ui, const tui_msg *m) {
         a->tapp->tick_ms = a->interval * 1000;
         return true;
     }
-    if (m->key == TUI_KEY_TAB) {
-        a->tab = (a->tab + 1) % 7;
+    /* Pane and section keys.  TAB switches panes, a digit names a section,
+     * [ ] walk the list, and the arrow keys move between the two panes. */
+    if (m->key == TUI_KEY_TAB || m->key == TUI_KEY_BACKTAB) {
+        a->pane = !a->pane;
         return true;
     }
-    if (m->key == TUI_KEY_BACKTAB) {
-        a->tab = (a->tab + 6) % 7;
+    if (m->key == TUI_KEY_RIGHT) {
+        if (a->pane == 0 && a->sec == SEC_STORAGE)
+            a->sto_open = true;
+        a->pane = 1;
         return true;
     }
-    if (m->key >= '1' && m->key <= '7') {
-        if (a->tab == 0 && m->key <= '4') { /* 1-4 are the areas here */
-            a->sub = m->key - '1';
-            a->storage.vp.sel = 0;
-            a->storage.vp.top = 0;
-            a->pvt_vp.sel = 0;
-            a->pvt_vp.top = 0;
-            return true;
+    if (m->key == TUI_KEY_LEFT) {
+        if (a->pane == 0 && a->sec == SEC_STORAGE && a->sto_open)
+            a->sto_open = false;
+        else if (a->pane == 0 && a->sec <= SEC_PVT)
+            set_sec(a, SEC_STORAGE);
+        else
+            a->pane = 0;
+        return true;
+    }
+    /* A menu code picks its row: a digit the top level, a letter one of
+     * the open group's areas (1a..1d).  The rows are the same table the
+     * pane draws, so the code cannot point at a section that is not on
+     * screen. */
+    if ((m->key >= '1' && m->key <= '9') || (m->key >= 'a' && m->key <= 'd')) {
+        secrow rows[SEC_COUNT + 1];
+        int n = sec_rows(a, rows, SEC_COUNT + 1);
+
+        for (int i = 0; i < n; i++) {
+            bool digit = m->key >= '1' && m->key <= '9';
+            bool hit = digit ? rows[i].sub == 0 && rows[i].num == m->key - '0'
+                             : rows[i].sub == (char)m->key;
+
+            if (hit) {
+                set_sec(a, rows[i].sec);
+                a->sec_vp.sel = i;
+                return true;
+            }
         }
-        a->tab = m->key - '1';
-        if (a->tab == 4)
-            a->have_ps = uss_ps_read(&a->ps);
-        else if (a->tab == 5)
-            a->have_fs = uss_fs_read(&a->fs);
-        else if (a->tab == 6) {
-            if (!a->log_on)
-                log_start(a);
-            log_poll(a);
-        }
+        return false;
+    }
+    if (m->key == '[' || m->key == ']') {
+        sec_step(a, m->key == ']' ? 1 : -1);
         return true;
     }
-    if ((m->key == 's' || m->key == 'S') && (a->tab == 0 || a->tab == 2)) {
-        int *key = a->tab == 0 ? &a->sub_sort : &a->job_sort;
-        int *dir = a->tab == 0 ? &a->sub_dir : &a->job_dir;
-        int n = a->tab == 0 ? SS_COUNT : JS_COUNT;
+    if (a->pane == 0 && (m->key == TUI_KEY_UP || m->key == TUI_KEY_DOWN)) {
+        sec_step(a, m->key == TUI_KEY_DOWN ? 1 : -1);
+        return true;
+    }
+    if ((m->key == 's' || m->key == 'S') &&
+        (a->sec <= SEC_PVT || a->sec == SEC_JOBS)) {
+        bool sto = a->sec <= SEC_PVT;
+        int *key = sto ? &a->sub_sort : &a->job_sort;
+        int *dir = sto ? &a->sub_dir : &a->job_dir;
+        int n = sto ? SS_COUNT : JS_COUNT;
 
         if (m->key == 's')
             *key = (*key + 1) % n;
@@ -1945,16 +2276,33 @@ static bool update(tui_app *ui, const tui_msg *m) {
             *dir = -*dir;
         return true;
     }
-    if (a->tab == 0 && (m->key == '\r' || m->key == '\n') && vrows(a) > 0) {
-        a->popup = true;
-        a->tcb_popup = folded(a);
-        return true;
+    if (m->key == '\r' || m->key == '\n') {
+        if (a->sec == SEC_STORAGE) {
+            if (a->pane == 0)
+                a->sto_open = !a->sto_open;
+            else
+                set_sec(a, a->kv_vp.sel < 4 ? a->kv_vp.sel : SEC_CSA);
+            return true;
+        }
+        if (a->sec <= SEC_PVT && vrows(a) > 0) {
+            if (panes_of(m->w, m->h).side)
+                a->pane = 1; /* the detail pane is already open */
+            else {
+                a->popup = true;
+                a->tcb_popup = folded(a);
+            }
+            return true;
+        }
+        if (a->pane == 0) {
+            a->pane = 1;
+            return true;
+        }
     }
 
-    height = vheight(a, m->h);
+    height = pane_body(panes_of(m->w, m->h).mid).h;
     if (height < 1)
         height = 1;
-    if (a->tab == 0 || a->tab == 2 || a->tab == 6)
+    if (a->pane == 1)
         return tui_viewport_key(vp_of(a), m->key, vrows(a), height);
     return false;
 }
@@ -1978,6 +2326,7 @@ static void run_tui(int interval) {
     if (gethostname(a.host, sizeof a.host - 1) != 0)
         (void)snprintf(a.host, sizeof a.host, "?");
     a.interval = interval;
+    a.sto_open = true;
     a.sub_sort = SS_USED;
     a.sub_dir = -1;
     a.job_sort = JS_ASID;
