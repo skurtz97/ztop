@@ -113,16 +113,19 @@ the detail pane gives way to a popup on `Enter`.
 | `s`, `S` | next sort column, reverse it (the header shows both) |
 | `t` | in the private area: fold the subpools by owning TCB |
 | `/` | filter the table (`Enter` keeps it, `ESC` clears it) |
-| `:` | command: `csa` `sqa` `lsqa` `pvt` `sys` `jobs` `page` `ps` `fs` `fold` `pause` `help` `quit` |
+| `:` | focus the command line on the last row: `csa` `sqa` `lsqa` `pvt` `sys` `jobs` `page` `ps` `fs` `fold` `pause` `help` `quit` |
 | `?` | help |
 | `q` | quit |
 
 Each table remembers its own selection and scroll position, so switching
 sections does not lose your place; a filter survives a section switch, and
 `ESC` on the filter line removes it.  The status line shows the subpool or
-address space under the cursor.  The design, including why the data
-sources are what they are, is in [DESIGN.md](DESIGN.md); the coding
-standards are in [C-PROGRAMMING-STANDARDS.md](C-PROGRAMMING-STANDARDS.md).
+address space under the cursor.  The command line is always the last row:
+`:` puts the cursor in it, `Enter` runs the command and gives the keys back
+to the panes, and the text stays there until the next command.  The design,
+including why the data sources are what they are, is in
+[DESIGN.md](DESIGN.md); the coding standards are in
+[C-PROGRAMMING-STANDARDS.md](C-PROGRAMMING-STANDARDS.md).
 
 ## What it is not
 

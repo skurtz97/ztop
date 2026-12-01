@@ -381,7 +381,7 @@ typedef struct app {
     unsigned char trend[4][32]; /* per-area use%, newest last */
     int ntrend[4];
     tui_viewport pvt_vp;
-    tui_viewport kv_vp; /* SYSTEM and PAGING rows */
+    tui_viewport kv_vp;  /* SYSTEM and PAGING rows */
     tui_viewport sec_vp; /* the left menu's scroll, when it cannot fit */
     pvt_row pvt[VSM_MAX_SUB];
     int npvt;
@@ -573,7 +573,8 @@ typedef struct panes {
 
 static panes panes_of(int w, int h) {
     panes p;
-    tui_rect full = {0, 1, w, h - 2};
+    /* header, key legend and the command line that is always on screen */
+    tui_rect full = {0, 1, w, h - 3};
 
     p.left = (tui_rect){0, 0, 0, 0};
     p.right = p.left;
@@ -1864,11 +1865,11 @@ typedef struct secrow {
  * The key handler walks this same list, so a code on screen is a code that
  * moves. */
 static int sec_rows(const app *a, secrow *rows, int max) {
-    static const char *const flat[] = {"system",   "jobs",       "paging",
-                                       "processes", "file systems", "console",
+    static const char *const flat[] = {
+        "system", "jobs", "paging", "processes", "file systems", "console",
     };
-    static const int flat_sec[] = {SEC_SYSTEM, SEC_JOBS, SEC_PAGING,
-                                   SEC_PS,     SEC_FS,   SEC_LOG,
+    static const int flat_sec[] = {
+        SEC_SYSTEM, SEC_JOBS, SEC_PAGING, SEC_PS, SEC_FS, SEC_LOG,
     };
     int n = 0, top = 0;
 
@@ -1916,12 +1917,11 @@ static void draw_sections(tui *t, app *a, tui_rect r) {
         char code[8];
 
         if (rows[i].sub != 0)
-            (void)snprintf(code, sizeof code, "%d%c", rows[i].num,
-                           rows[i].sub);
+            (void)snprintf(code, sizeof code, "%d%c", rows[i].num, rows[i].sub);
         else
             (void)snprintf(code, sizeof code, "%d", rows[i].num);
-        tui_printf(t, r.x + rows[i].depth * 2, y, 3,
-                   on ? TUI_TAB_ON : TUI_META, "%s", code);
+        tui_printf(t, r.x + rows[i].depth * 2, y, 3, on ? TUI_TAB_ON : TUI_META,
+                   "%s", code);
         if (rows[i].sec == SEC_STORAGE)
             tui_printf(t, x, y, w, on ? TUI_TAB_ON : TUI_ACCENT, "%s %s",
                        a->sto_open ? "-" : "+", rows[i].name);
@@ -1983,19 +1983,24 @@ static void view(void *model, tui *t) {
     if (a->help)
         draw_help(t);
     status_right(a, right_text, sizeof right_text);
-    tui_statusbar(t, nullptr, right_text);
     if (a->filtering) {
-        tui_put(t, 0, t->h - 1, "/", 1, TUI_KEYCAP);
-        tui_input_draw(t, (tui_rect){1, t->h - 1, t->w - 1, 1}, &a->fin,
-                       TUI_BAR);
-    } else if (a->commanding) {
-        tui_put(t, 0, t->h - 1, ":", 1, TUI_KEYCAP);
-        tui_input_draw(t, (tui_rect){1, t->h - 1, t->w - 1, 1}, &a->cin,
+        tui_put(t, 0, t->h - 2, "/", 1, TUI_KEYCAP);
+        tui_input_draw(t, (tui_rect){1, t->h - 2, t->w - 1, 1}, &a->fin,
                        TUI_BAR);
     } else {
-        tui_keymap_footer(t, 0, t->h - 1, t->w - 20, keymap, KEYMAP_COUNT,
+        int n = (int)strlen(right_text);
+
+        tui_fill(t, 0, t->h - 2, t->w, 1, ' ', TUI_BAR);
+        tui_keymap_footer(t, 0, t->h - 2, t->w - 20, keymap, KEYMAP_COUNT,
                           a->sec);
+        if (n > 0)
+            tui_printf(t, t->w - 1 - n, t->h - 2, n, TUI_PLAIN, "%s",
+                       right_text);
     }
+    /* The command line stays on the last row whether it has focus or not. */
+    tui_fill(t, 0, t->h - 1, t->w, 1, ' ', TUI_BAR);
+    tui_put(t, 0, t->h - 1, ":", 1, TUI_KEYCAP);
+    tui_input_draw(t, (tui_rect){1, t->h - 1, t->w - 1, 1}, &a->cin, TUI_BAR);
 }
 
 static bool parse_areas(const char *s, unsigned int *mask) {
@@ -2070,6 +2075,15 @@ static bool mouse_event(tui_app *ui, const tui_msg *m) {
     }
     if (mo->release || mo->button != 0)
         return false;
+    if (mo->y == m->h - 1) {
+        a->filtering = false;
+        a->commanding = true;
+        a->cin.focus = true;
+        return true;
+    }
+    /* A click on the panes takes the keys back from the command line. */
+    a->commanding = false;
+    a->cin.focus = false;
     if (tui_rect_hit(p.left, mo->x, mo->y)) {
         secrow rows[SEC_COUNT + 1];
         int n = sec_rows(a, rows, SEC_COUNT + 1);
@@ -2139,9 +2153,12 @@ static bool update(tui_app *ui, const tui_msg *m) {
             a->filtering = false;
             a->commanding = false;
         } else if (m->key == '\r' || m->key == '\n') {
-            if (a->commanding)
+            if (a->commanding) {
                 run_command(a, a->cin.buf);
-            a->cin = (tui_input){};
+                a->cin.focus = false; /* the text stays, the keys come back */
+            } else {
+                a->fin = (tui_input){};
+            }
             a->filtering = false;
             a->commanding = false;
         } else {
@@ -2221,8 +2238,7 @@ static bool update(tui_app *ui, const tui_msg *m) {
      * the open group's areas (1a..1d).  The rows are the same table the
      * pane draws, so the code cannot point at a section that is not on
      * screen. */
-    if ((m->key >= '1' && m->key <= '9') ||
-        (m->key >= 'a' && m->key <= 'd')) {
+    if ((m->key >= '1' && m->key <= '9') || (m->key >= 'a' && m->key <= 'd')) {
         secrow rows[SEC_COUNT + 1];
         int n = sec_rows(a, rows, SEC_COUNT + 1);
 
