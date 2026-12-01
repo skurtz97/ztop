@@ -120,7 +120,13 @@ bool zsys_read(zsys *z) {
             continue; /* ASID is free */
         j->ascb = entry;
         j->asid = rd16((uintptr_t)entry + 0x24);
-        namep = rd32((uintptr_t)entry + 0xB0);
+        /* ASCBJBNI (X'AC') is the job name of an initiated program, i.e. a
+         * batch job; ASCBJBNS (X'B0') is the name a start, mount or logon
+         * gave.  A batch job has only the former, so preferring BNS would
+         * leave every batch address space nameless.  IEAD100, ASCB. */
+        namep = rd32((uintptr_t)entry + 0xAC);
+        if (namep == 0)
+            namep = rd32((uintptr_t)entry + 0xB0);
         if (namep == 0)
             continue;
         ebcdic(j->name, sizeof j->name, (const void *)(uintptr_t)namep, 8);
