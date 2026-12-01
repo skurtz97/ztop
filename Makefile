@@ -8,14 +8,16 @@
 #
 #   make            build ./ztop (z/OS)
 #   make check      run it against storage, system and jobs
-#   make test       parser, library and system helpers, on any host
-#   make tidy       clang-tidy over the portable sources
+#   make test       parser and library under clang on Linux (sanitizers)
+#   make tidy       clang-tidy over what Linux can compile
 #   make demo       tui/demo, the library on its own
 #   make clean      remove what the targets above write
 #
 # z/OS only for ./ztop: VSMLIST, the PSA and the ASVT do not exist
-# elsewhere, so `make` on another host says so and stops.  This tree is
-# kept on Linux as a backup and for the portable tests.
+# elsewhere, so `make` on another host says so and stops.  The Linux
+# build is a development aid -- it runs the sanitizers over the parser
+# and the library -- not a platform: behaviour is checked on z/OS with
+# `make check` and `make leakcheck`.
 #
 # The build is POSIX make, the make z/OS ships: no :=, no ?=, no ifeq,
 # no $(shell), no pattern rules.  One more z/OS make trait: a recipe line
@@ -39,12 +41,13 @@ LDFLAGS  = -Wl,'-bAC(1)'
 ASFLAGS  = -fno-integrated-as -Xpreprocessor -P
 
 # The library is compiled into the program rather than linked as an
-# archive: one binary, and the same sources build on Linux for the tests.
+# archive: one binary, and the Linux build compiles the same sources for
+# the sanitizer run.
 SRC = src/ztop.c src/vsm.c src/sys.c src/uss.c src/mdb.c src/zmcs.c tui/tui.c
 OBJ = src/zvslist.o src/zmcs.o
 HDR = src/vsm.h src/sys.h src/uss.h src/mdb.h tui/tui.h
 
-# The portable half: no z/OS services, no terminal.
+# What Linux can compile: no z/OS services, no terminal.
 TESTCC    = cc
 TESTFLAGS = -std=c23 -g -O1 -Wall -Wextra -Wshadow -Wpedantic \
             -D_XOPEN_SOURCE=500 -D_POSIX_C_SOURCE=200112L

@@ -49,8 +49,11 @@ make leakcheck  # every mode under the LE storage and heap checks
 tools then read ASCII as EBCDIC: make spins on the Makefile, `sh` rejects
 the test script.
 
-The parser, the library and `sys.c`'s structure have no z/OS dependency,
-so on any host with a C compiler:
+The parser and the screen library are plain C, and clang on Linux
+compiles them for the sanitizer run (ASan/UBSan) between z/OS runs.  That
+build is a development aid, not a platform: it says nothing about
+behaviour, and `make test` there proves the C compiles and the parsers
+handle their synthetic bytes.
 
 ```sh
 make test TESTCC=cc     # synthetic VSMLIST bytes and library buffers

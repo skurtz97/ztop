@@ -358,8 +358,10 @@ Every build is `-std=c23`: `nullptr`, `constexpr`, `static_assert`, `bool`
 and integer/enum-typed limits (`enum { TUI_MAX_W = 500 };`).  The library
 types are `typedef struct name { ... } name;`, so code says `tui *t`, not
 `struct tui *t`.  `tui/tui.h` wraps its declarations in `extern "C"`, so a
-C++ program can include the library header; the portable tree is built
-with the same flags the z/OS build uses.
+C++ program can include the library header.  The sources clang compiles
+on Linux use the same flags the z/OS build uses; Linux is where the
+sanitizers run, not a platform the program targets (see
+`C-PROGRAMMING-STANDARDS.md`, 1.4).
 
 One `constexpr` does not survive the target compiler: IBM Open XL 2.2
 rejects `static constexpr char ZTOP_VERSION[] = "0.3";` with "constexpr
