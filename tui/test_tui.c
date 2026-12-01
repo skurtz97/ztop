@@ -329,6 +329,7 @@ int main(void) {
     test_input();
     test_table();
     test_decode();
+    test_scrollbar();
     test_widgets();
     test_tick();
     (void)printf("test_tui: %s\n", fails == 0 ? "ok" : "FAILED");
