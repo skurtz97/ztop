@@ -376,6 +376,25 @@ panes one row above it.  The decoder resolves modified CSI sequences
 whole sequence before the table sees it: a terminal's Ctrl-arrow must not
 drop its tail into the keymap, where a digit would be a section.
 
+## The command line
+
+The commands are a second table (`command`: name, alias, argument, help,
+`sec`), and `sec` is what makes one table enough: a non-negative value is
+a section to open, a negative one is an `ACT_*` action, so the action
+values are written out and must stay negative.  `run_command` is the only
+runner; the hint row, `Tab` completion and the greyed tail all read the
+same array, so a name cannot be in one and missing from another, and
+`command_of` (exact name or alias) is the only lookup.  `Tab` takes a
+unique match to its name and a space, several to their longest common
+prefix, none to nothing; it does nothing once the line has an argument.
+The hint row, on the row the footer normally uses, shows the matching
+names, or the single match's argument and help, or the reason the line is
+wrong.  A command's answer - a filter applied, an interval refused, a
+column that does not exist - goes in the model's `note` and stays until
+the next key; a command that changes the screen visibly (`sort`, a
+section jump) says nothing.  No command allocates and none blocks: the
+work is the same call the key or the tick already made.
+
 ## Colour and layout
 
 A cell carries a foreground and a background from the xterm-256 palette
@@ -438,6 +457,19 @@ files can say why they remain rather than being silently carried:
   started passing a one-character string.)
 - `cert-int09-c` for the key enum before this change: now every enumerator
   has its value written out, which is also what makes the order irrelevant.
+- `src/ztop.c` is not in `make tidy`'s file set, because it includes z/OS
+  headers; clang-tidy over it with the Linux flags reports eighteen
+  findings, sixteen of them older than the command line.  Two are the new
+  action switch flipping a `bool` (`a->pvt_fold = !a->pvt_fold`), the same
+  idiom the key handler already has; the rest are
+  `readability-implicit-bool-conversion` on `bool` returns, a
+  `bugprone-misplaced-widening-cast`, a `readability-trailing-comma` on the
+  section enum, and one `clang-analyzer-core.StackAddressEscape` at
+  `draw_storage`'s local `cols`.  That last one stands because the address
+  is stored in `a->storage.cols` and read only by the `tui_table_draw` call
+  in the same frame, after the assignment; the pointer is never read
+  between frames.  It is worth a second look anyway, since a future reader
+  of `a->storage` outside the draw would be reading a dead frame.
 
 ## Open
 
@@ -451,6 +483,13 @@ files can say why they remain rather than being silently carried:
 - `SP=PVT` folding by owning TCB (`t`), the filter (`/`) and the command
   line (`:`) are exercised on a Linux pty with synthetic data only; the
   folded table has not been seen against a real `VSMLIST` PVT answer yet.
+  On that pty the command line's table, `Tab` completion (unique, common
+  prefix, none, and after an argument), the hint row, the greyed tail and
+  the `note` answer were exercised for `sort`, `filter`, `interval`,
+  `refresh`, a section jump and a name that does not exist.  The z/OS
+  build of this change has not been made or run: no host was available,
+  so `make`, `make check` and `make leakcheck` are pending, and nothing
+  here is evidence about z/OS.
 - The three-pane screen, the STORAGE group and its overview, the section
   keymap and the mouse hit-test are exercised on a Linux pty only.  The
   layout arithmetic (16-column left pane, detail pane from 100 columns,
