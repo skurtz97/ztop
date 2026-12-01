@@ -189,6 +189,21 @@ static bool cpr_size(int in, int outfd, int *w, int *h) {
     return true;
 }
 
+/* A positive geometry hint from the environment, or 0 when unset or
+ * unusable.  The value is clamped later, with the other bounds. */
+static int env_geometry(const char *name) {
+    const char *s = getenv(name);
+    char *end;
+    long v;
+
+    if (s == nullptr)
+        return 0;
+    v = strtol(s, &end, 10);
+    if (end == s || v <= 0 || v > 100000)
+        return 0;
+    return (int)v;
+}
+
 static void probe_size(tui *t, int *w, int *h) {
     struct winsize ws;
 
@@ -199,12 +214,13 @@ static void probe_size(tui *t, int *w, int *h) {
         *w = ws.ws_col;
         *h = ws.ws_row;
     } else if (!cpr_size(t->fd_in, t->fd_out, w, h)) {
-        const char *c = getenv("COLUMNS");
-        const char *l = getenv("LINES");
-        if (c != nullptr && atoi(c) > 0)
-            *w = atoi(c);
-        if (l != nullptr && atoi(l) > 0)
-            *h = atoi(l);
+        int c = env_geometry("COLUMNS");
+        int l = env_geometry("LINES");
+
+        if (c > 0)
+            *w = c;
+        if (l > 0)
+            *h = l;
     }
     if (*w > TUI_MAX_W)
         *w = TUI_MAX_W;

@@ -309,7 +309,8 @@ used/free/mapped/total and its share in use in the threshold colour, with
 a trend graph once five samples are held; the STORAGE row itself shows the
 four areas and the address-space count sits in its list.  Whatever does
 not fit at the current width is dropped rather than truncated into the
-field beside it.  Below 100 columns the detail pane is dropped
+field beside it; a scrollbar takes the table's last column, so the frame
+it sits in stays a frame.  Below 100 columns the detail pane is dropped
 and `Enter` opens the same fields as a popup on top of the list: a third
 of a 90-column terminal is a column of noise.
 
@@ -447,9 +448,8 @@ files can say why they remain rather than being silently carried:
   flag mask is masked again before use; an explicit `unsigned` cast at
   every site would add noise without changing a result.
 - `bugprone-unchecked-string-to-number-conversion` on `atoi(COLUMNS)` and
-  `atoi(LINES)` in the terminal size fallback.  A terminal size is
-  advisory: a malformed value falls back to 80x24, which is the behaviour
-  wanted, and `strtol` with an error path would not be better.
+  `atoi(LINES)`: gone with `env_geometry()`, which strtol's the value once
+  and ignores a malformed one, so the fallback to 80x24 is unchanged.
 - `clang-analyzer-security.ArrayBound` at the `region[]` guard in
   `src/vsm.c:259`: one analyzer false positive, the bound is checked
   immediately before the access.  (The second one this note used to
