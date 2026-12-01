@@ -87,6 +87,10 @@ static void test_tabs(void) {
     CHECK(act == 0);
     CHECK(tui_tabs_key(TUI_KEY_LEFT, &act, 3));
     CHECK(act == 2);
+    CHECK(tui_tabs_key('2', &act, 3));
+    CHECK(act == 1);
+    CHECK(!tui_tabs_key('4', &act, 3));
+    CHECK(act == 1);
     CHECK(!tui_tabs_key('x', &act, 3));
 
     tui t;
@@ -121,6 +125,9 @@ static void test_input(void) {
     CHECK(tui_input_key(&in, TUI_KEY_DEL));
     CHECK(strcmp(in.buf, "aX") == 0 && in.pos == 2);
     CHECK(tui_input_key(&in, TUI_KEY_BACKTAB) == false);
+    /* A key code is not text, however printable its low byte looks. */
+    CHECK(tui_input_key(&in, TUI_KEY_UP) == false);
+    CHECK(strcmp(in.buf, "aX") == 0);
     CHECK(tui_input_key(&in, 8));
     CHECK(strcmp(in.buf, "a") == 0 && in.pos == 1);
     CHECK(tui_input_key(&in, TUI_KEY_END));
@@ -155,6 +162,50 @@ static void test_table(void) {
     tui_table_draw(&t, (tui_rect){0, 0, 20, 5}, &tb, 3, called, nullptr,
                    nullptr);
     CHECK(cell(&t, 6, 3) == 'r'); /* third row is last visible */
+    free(t.cur);
+    free(t.old);
+}
+
+/* The mouse and the modified keys are sequences, not bytes: a CSI with a
+ * modifier must come back as its base key and leave nothing behind. */
+static void test_decode(void) {
+    tui t;
+    int p[2];
+#ifdef __MVS__
+    static const char right[] = {0x27, '[', '1', ';', '5', 'C'};
+    static const char f1[] = {0x27, 'O', 'P'};
+#else
+    static const char right[] = {0x1b, '[', '1', ';', '5', 'C'};
+    static const char f1[] = {0x1b, 'O', 'P'};
+#endif
+
+    memset(&t, 0, sizeof t);
+    CHECK(pipe(p) == 0);
+    t.fd_in = p[0];
+    CHECK(write(p[1], right, sizeof right) == (ssize_t)sizeof right);
+    CHECK(tui_key(&t, 0) == TUI_KEY_RIGHT);
+    CHECK(t.inlen == 0);
+    CHECK(write(p[1], f1, sizeof f1) == (ssize_t)sizeof f1);
+    CHECK(tui_key(&t, 0) == TUI_KEY_NONE); /* consumed, not ESC O P */
+    CHECK(t.inlen == 0);
+    (void)close(p[0]);
+    (void)close(p[1]);
+}
+
+/* A scrollbar takes the table's last column, never the frame's border. */
+static void test_scrollbar(void) {
+    static const tui_col cols[1] = {{"A", 8, false}};
+    tui_table tb = {cols, 1, {0, 0}};
+    tui t;
+
+    memset(&t, 0, sizeof t);
+    CHECK(tui_alloc(&t, 20, 8));
+    tui_box_frame(&t, 0, 0, 20, 8, TUI_FRAME, nullptr, TUI_PLAIN);
+    tui_table_draw(&t, (tui_rect){1, 1, 18, 6}, &tb, 50, called, nullptr,
+                   nullptr);
+    CHECK(cell(&t, 19, 2) == '|'); /* right border survives */
+    CHECK(cell(&t, 18, 2) == '#'); /* thumb */
+    CHECK(cell(&t, 18, 3) == '|'); /* track */
     free(t.cur);
     free(t.old);
 }
@@ -277,6 +328,8 @@ int main(void) {
     test_tabs();
     test_input();
     test_table();
+    test_decode();
+    test_scrollbar();
     test_widgets();
     test_tick();
     (void)printf("test_tui: %s\n", fails == 0 ? "ok" : "FAILED");

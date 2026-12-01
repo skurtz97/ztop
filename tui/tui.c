@@ -189,6 +189,21 @@ static bool cpr_size(int in, int outfd, int *w, int *h) {
     return true;
 }
 
+/* A positive geometry hint from the environment, or 0 when unset or
+ * unusable.  The value is clamped later, with the other bounds. */
+static int env_geometry(const char *name) {
+    const char *s = getenv(name);
+    char *end;
+    long v;
+
+    if (s == nullptr)
+        return 0;
+    v = strtol(s, &end, 10);
+    if (end == s || v <= 0 || v > 100000)
+        return 0;
+    return (int)v;
+}
+
 static void probe_size(tui *t, int *w, int *h) {
     struct winsize ws;
 
@@ -199,12 +214,13 @@ static void probe_size(tui *t, int *w, int *h) {
         *w = ws.ws_col;
         *h = ws.ws_row;
     } else if (!cpr_size(t->fd_in, t->fd_out, w, h)) {
-        const char *c = getenv("COLUMNS");
-        const char *l = getenv("LINES");
-        if (c != nullptr && atoi(c) > 0)
-            *w = atoi(c);
-        if (l != nullptr && atoi(l) > 0)
-            *h = atoi(l);
+        int c = env_geometry("COLUMNS");
+        int l = env_geometry("LINES");
+
+        if (c > 0)
+            *w = c;
+        if (l > 0)
+            *h = l;
     }
     if (*w > TUI_MAX_W)
         *w = TUI_MAX_W;
@@ -604,6 +620,38 @@ static int decode(tui *t) {
     }
     if (t->inlen < 2)
         return TUI_KEY_NONE;
+    /* SS3: application cursor keys and F1-F4.  The final byte is the key;
+     * an F-key is consumed rather than mistaken for ESC followed by text. */
+    if (b[1] == 'O') {
+        int k = TUI_KEY_NONE;
+
+        if (t->inlen < 3)
+            return TUI_KEY_NONE;
+        switch (b[2]) {
+        case 'A':
+            k = TUI_KEY_UP;
+            break;
+        case 'B':
+            k = TUI_KEY_DOWN;
+            break;
+        case 'C':
+            k = TUI_KEY_RIGHT;
+            break;
+        case 'D':
+            k = TUI_KEY_LEFT;
+            break;
+        case 'H':
+            k = TUI_KEY_HOME;
+            break;
+        case 'F':
+            k = TUI_KEY_END;
+            break;
+        default:
+            break;
+        }
+        shift_in(t, 3);
+        return k;
+    }
     if (b[1] != '[') {
         shift_in(t, 1);
         return TUI_KEY_ESC;
@@ -678,6 +726,45 @@ static int decode(tui *t) {
         }
         if (i >= t->inlen)
             return TUI_KEY_NONE; /* wait for the final byte */
+        /* A modifier between the number and the final byte (CSI 1;5C, the
+         * Ctrl-Right and friends).  The modifier is dropped and the base
+         * key is returned; the sequence must not leak its tail as keys. */
+        if (b[i] == ';') {
+            int j = i;
+
+            /* Skip the modifier's parameters -- digits and ';' -- by
+             * character, not by byte range: EBCDIC puts ';' and the
+             * digits outside the ASCII 0x30-0x7e block. */
+            while (j < t->inlen &&
+                   ((b[j] >= '0' && b[j] <= '9') || b[j] == ';'))
+                j++;
+            if (j >= t->inlen)
+                return TUI_KEY_NONE; /* wait for the final byte */
+            switch (b[j]) {
+            case 'A':
+                k = TUI_KEY_UP;
+                break;
+            case 'B':
+                k = TUI_KEY_DOWN;
+                break;
+            case 'C':
+                k = TUI_KEY_RIGHT;
+                break;
+            case 'D':
+                k = TUI_KEY_LEFT;
+                break;
+            case 'H':
+                k = TUI_KEY_HOME;
+                break;
+            case 'F':
+                k = TUI_KEY_END;
+                break;
+            default:
+                break;
+            }
+            shift_in(t, j + 1);
+            return k;
+        }
         if (i < t->inlen && b[i] == '~') {
             switch (v) {
             case 1:
@@ -899,13 +986,13 @@ bool tui_viewport_key(tui_viewport *v, int key, int rows, int height) {
 /* A proportional thumb on the last free column, only when there is more to
  * see than fits. */
 static void draw_scrollbar(tui *t, tui_rect r, int rows, int top, int height) {
-    int x = r.x + r.w;
+    int x = r.x + r.w - 1;
     int thumb_h, max_top, thumb_y;
 
     if (rows <= height || r.w <= 2)
         return;
     if (x >= t->w)
-        x = r.x + r.w - 1;
+        x = t->w - 1;
     thumb_h = height * height / rows;
     if (thumb_h < 1)
         thumb_h = 1;
@@ -923,18 +1010,23 @@ void tui_table_draw(tui *t, tui_rect r, const tui_table *tb, int rows,
                     tui_cell_fn cell, tui_rowstyle_fn rowstyle, void *ctx) {
     int x = r.x;
     int height = r.h - 1;
+    int bodyw = r.w;
     char buf[TUI_CELL_MAX];
 
     if (r.w <= 0 || r.h <= 0)
         return;
-    tui_fill(t, r.x, r.y, r.w, 1, ' ', TUI_LABEL);
-    for (int c = 0; c < tb->ncols && x < r.x + r.w; c++) {
+    /* A scrollbar takes the table's last column, so the frame it sits in
+     * stays a frame. */
+    if (rows > height && bodyw > 1)
+        bodyw--;
+    tui_fill(t, r.x, r.y, bodyw, 1, ' ', TUI_LABEL);
+    for (int c = 0; c < tb->ncols && x < r.x + bodyw; c++) {
         int w = tb->cols[c].width;
         char up[32];
         size_t n;
 
-        if (w > r.x + r.w - x)
-            w = r.x + r.w - x;
+        if (w > r.x + bodyw - x)
+            w = r.x + bodyw - x;
         n = strlen(tb->cols[c].title);
         if (n >= sizeof up)
             n = sizeof up - 1;
@@ -965,16 +1057,16 @@ void tui_table_draw(tui *t, tui_rect r, const tui_table *tb, int rows,
             tui_style fs = st;
 
             fs.bg = TUI_SEL_BG;
-            tui_fill(t, r.x, y, r.w, 1, ' ', fs);
+            tui_fill(t, r.x, y, bodyw, 1, ' ', fs);
             st = fs;
         } else {
-            tui_fill(t, r.x, y, r.w, 1, ' ', TUI_PLAIN);
+            tui_fill(t, r.x, y, bodyw, 1, ' ', TUI_PLAIN);
         }
-        for (int c = 0; c < tb->ncols && x < r.x + r.w; c++) {
+        for (int c = 0; c < tb->ncols && x < r.x + bodyw; c++) {
             int w = tb->cols[c].width;
 
-            if (w > r.x + r.w - x)
-                w = r.x + r.w - x;
+            if (w > r.x + bodyw - x)
+                w = r.x + bodyw - x;
             buf[0] = '\0';
             if (cell != nullptr)
                 cell(ctx, row, c, buf, sizeof buf);
@@ -999,6 +1091,10 @@ bool tui_table_key(tui_table *tb, int key, int rows, int height) {
 /* ---- tabs ------------------------------------------------------------ */
 
 bool tui_tabs_key(int key, int *active, int n) {
+    if (key >= '1' && key <= '9' && key - '1' < n) {
+        *active = key - '1';
+        return true;
+    }
     switch (key) {
     case TUI_KEY_RIGHT:
     case TUI_KEY_TAB:
@@ -1039,7 +1135,9 @@ void tui_input_draw(tui *t, tui_rect r, const tui_input *in, tui_style st) {
 bool tui_input_key(tui_input *in, int key) {
     if (!in->focus)
         return false;
-    if (key >= 32 && key < 127) {
+    /* isprint, not an ASCII range: an EBCDIC letter is above 127.  A key
+     * code is above 255, and its low byte could be printable. */
+    if (key >= 0 && key < 256 && isprint((unsigned char)key)) {
         if (in->len + 1 >= (int)sizeof in->buf)
             return true;
         memmove(in->buf + in->pos + 1, in->buf + in->pos,
