@@ -52,9 +52,16 @@ typedef struct zmcs_req {
     int rsn;                     /**< 24: service reason code */
     unsigned char ecb[4];        /**< 28: MSGECB, posted on a message */
     unsigned alet;               /**< 32: MCSCSAA: ALET, from the service */
-    unsigned long long save[18]; /**< 40: the stub's save area */
+    alignas(8) unsigned long long save[18]; /**< 40: the stub's save area */
     void *csa;                   /**< 184: MCSCSA: status area, from it */
 } zmcs_req;
+
+/* The stub stores into save with STMG and MCSCSA is a doubleword data
+ * area, so the block has to be doubleword aligned on the C side too: the
+ * alignment is part of the interface the assembler offsets assume, not a
+ * side effect of save[] being 64 bits wide. */
+static_assert(alignof(zmcs_req) == 8,
+              "zmcs_req: save[] and MCSCSA need a doubleword");
 
 /** Largest MDB we copy out of the console's data space. */
 enum { ZMCS_MDB_MAX = 4096 };
