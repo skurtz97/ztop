@@ -232,7 +232,8 @@ int tui_tabs_draw(tui *t, int x, int y, const char *const *labels, int n,
 /** @brief Which tab covers cell @p x, or -1.  Tabs start at column 0. */
 int tui_tabs_hit(int x, const char *const *labels, int n);
 
-/** Cycle tabs with left/right/tab/backtab; true when it was consumed. */
+/** Cycle tabs with left/right/tab/backtab, select one with 1..9; true when
+ * it was consumed. */
 bool tui_tabs_key(int key, int *active, int n);
 
 /** @brief One key binding, for the footer and the help overlay. */
