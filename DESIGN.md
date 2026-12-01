@@ -284,15 +284,34 @@ whose `TERM` is not one we recognise gets `+ - | #` instead, because
 a background, not reverse video: reverse video is what makes a table read
 as curses.
 
-A view is one titled panel across the body -- `+-- STORAGE ---...---+`
-in the source, drawn as a box on a terminal that has DEC graphics -- with
-the tab row above it, the machine's identity on the top bar and the keys
-on the status line, so that every view has the same frame and the screen
-reads as one program.  Numbers that carry a view (the area's
-used/free/mapped/total and its share in use, the address-space count) sit
-either on the panel's first row or in its bottom border, next to the
-table; whatever does not fit at the current width is dropped rather than
-truncated into the field beside it.
+The screen is three panes of one frame -- SECTIONS, the selected
+section's list, and DETAIL -- drawn as boxes on a terminal that has DEC
+graphics, with the machine's identity and the refresh rate on the top bar
+and the keys on the bottom row.  Sections replaced the tab row: a tab is a destination
+you have to remember, a section is a row you can see, and a row is the
+only one of the two that can grow a second level.  The two borders the panes share are drawn
+once each, and `TAB` or the arrow keys move the highlight between them, so
+the screen reads as one program rather than three.  The left pane is a
+two-level tree: STORAGE folds open into CSA, SQA, LSQA and PVT and shut
+again with `Enter`, and the four areas are not peer destinations because
+they are one question -- where memory is going -- asked four times.  The
+rows are built from one table per frame (`sec_rows`), so the highlight,
+the up/down keys and the mouse hit-test walk the same list, and a folded
+group costs one key press instead of four.  Each row carries the code that
+selects it -- `1` for STORAGE, `1a`..`1d` for its areas, `2`.. for the flat
+sections -- printed beside the name and handled through that same table,
+so the number a user reads is the number that works.  The menu has its own
+viewport and scrolls when the rows outgrow the box; the wheel and the
+hit-test use the scrolled position, not the row's index in the table.
+
+Numbers that carry a section sit in the detail pane: the area's
+used/free/mapped/total and its share in use in the threshold colour, with
+a trend graph once five samples are held; the STORAGE row itself shows the
+four areas and the address-space count sits in its list.  Whatever does
+not fit at the current width is dropped rather than truncated into the
+field beside it.  Below 100 columns the detail pane is dropped
+and `Enter` opens the same fields as a popup on top of the list: a third
+of a 90-column terminal is a column of noise.
 
 Four z/OS details are load-bearing:
 
@@ -343,12 +362,19 @@ description.  Reproduced in zash, bash, zsh and `sh` on CBT; gone in whoson
 ## One table for the keys
 
 The keys are a table of bindings (`tui_binding`: key, label, group, the
-tabs it applies to, whether it fits in the footer).  The footer line and
-the `?` overlay are both generated from that table, so a key cannot be
-documented in one place and forgotten in the other, and the tab mask keeps
-`/`, `j`/`k` and `s` out of views where they would do nothing.  The
-application's key handling is one `switch`-free chain of comparisons in
-`update()`; the table is a description of it, not a second implementation.
+sections it applies to, whether it fits in the footer).  The footer line
+(the row above the command line) and the `?` overlay are both generated
+from that table, so a key cannot be documented in one place and forgotten
+in the other, and the section mask keeps `/`, `j`/`k` and `s` out of
+sections where they would do nothing.  The application's key handling is
+one `switch`-free chain of comparisons in `update()`; the table is a
+description of it, not a second implementation.  The last row is the
+command line, drawn whether or not it has focus; `:` focuses it, `Enter`
+runs and blurs it so single keys keep working, and `panes_of` stops the
+panes one row above it.  The decoder resolves modified CSI sequences
+(`ESC[1;5C`) and SS3 keys (`ESC O P`) to their base key and consumes the
+whole sequence before the table sees it: a terminal's Ctrl-arrow must not
+drop its tail into the keymap, where a digit would be a section.
 
 ## Colour and layout
 
@@ -422,10 +448,14 @@ files can say why they remain rather than being silently carried:
 - Area sizes for SQA, LSQA and the private area.  `VSMLIST` reports
   allocation and free space, not the limit; a percentage there needs a
   different source, and none is planned.
-- `SP=PVT` folding by owning TCB (`t`), the inspector pane (`i`), the
-  filter (`/`) and the command line (`:`) are exercised on a Linux pty with
-  synthetic data only; the folded table has not been seen against a real
-  `VSMLIST` PVT answer yet.
+- `SP=PVT` folding by owning TCB (`t`), the filter (`/`) and the command
+  line (`:`) are exercised on a Linux pty with synthetic data only; the
+  folded table has not been seen against a real `VSMLIST` PVT answer yet.
+- The three-pane screen, the STORAGE group and its overview, the section
+  keymap and the mouse hit-test are exercised on a Linux pty only.  The
+  layout arithmetic (16-column left pane, detail pane from 100 columns,
+  60x16 minimum) has not been seen on a 3270 emulator, where the DEC
+  graphics set falls back to `+ - |` and the cells are exactly 80x24.
 - The full-screen view has been exercised on a Linux pty and a z/OS pty:
   view switching, area switching, scrolling, help, quit and the cursor
   restore.  What has not been seen is a real xterm over SSH answering the
