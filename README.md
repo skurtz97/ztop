@@ -109,9 +109,8 @@ Each table remembers its own selection and scroll position, so switching
 views does not lose your place; a filter survives a tab switch, and `ESC`
 on the filter line removes it.  The status line shows the subpool or
 address space under the cursor.  The design, including why the data
-sources are what they are, is in [DESIGN.md](DESIGN.md); how a change is
-built, tested and reviewed, and the terms for using an AI agent at all,
-are in [AGENTS.md](AGENTS.md).
+sources are what they are, is in [DESIGN.md](DESIGN.md); the coding
+standards are in [C-PROGRAMMING-STANDARDS.md](C-PROGRAMMING-STANDARDS.md).
 
 ## What it is not
 
