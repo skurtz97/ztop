@@ -604,6 +604,38 @@ static int decode(tui *t) {
     }
     if (t->inlen < 2)
         return TUI_KEY_NONE;
+    /* SS3: application cursor keys and F1-F4.  The final byte is the key;
+     * an F-key is consumed rather than mistaken for ESC followed by text. */
+    if (b[1] == 'O') {
+        int k = TUI_KEY_NONE;
+
+        if (t->inlen < 3)
+            return TUI_KEY_NONE;
+        switch (b[2]) {
+        case 'A':
+            k = TUI_KEY_UP;
+            break;
+        case 'B':
+            k = TUI_KEY_DOWN;
+            break;
+        case 'C':
+            k = TUI_KEY_RIGHT;
+            break;
+        case 'D':
+            k = TUI_KEY_LEFT;
+            break;
+        case 'H':
+            k = TUI_KEY_HOME;
+            break;
+        case 'F':
+            k = TUI_KEY_END;
+            break;
+        default:
+            break;
+        }
+        shift_in(t, 3);
+        return k;
+    }
     if (b[1] != '[') {
         shift_in(t, 1);
         return TUI_KEY_ESC;
@@ -678,6 +710,45 @@ static int decode(tui *t) {
         }
         if (i >= t->inlen)
             return TUI_KEY_NONE; /* wait for the final byte */
+        /* A modifier between the number and the final byte (CSI 1;5C, the
+         * Ctrl-Right and friends).  The modifier is dropped and the base
+         * key is returned; the sequence must not leak its tail as keys. */
+        if (b[i] == ';') {
+            int j = i;
+
+            /* Skip the modifier's parameters -- digits and ';' -- by
+             * character, not by byte range: EBCDIC puts ';' and the
+             * digits outside the ASCII 0x30-0x7e block. */
+            while (j < t->inlen &&
+                   ((b[j] >= '0' && b[j] <= '9') || b[j] == ';'))
+                j++;
+            if (j >= t->inlen)
+                return TUI_KEY_NONE; /* wait for the final byte */
+            switch (b[j]) {
+            case 'A':
+                k = TUI_KEY_UP;
+                break;
+            case 'B':
+                k = TUI_KEY_DOWN;
+                break;
+            case 'C':
+                k = TUI_KEY_RIGHT;
+                break;
+            case 'D':
+                k = TUI_KEY_LEFT;
+                break;
+            case 'H':
+                k = TUI_KEY_HOME;
+                break;
+            case 'F':
+                k = TUI_KEY_END;
+                break;
+            default:
+                break;
+            }
+            shift_in(t, j + 1);
+            return k;
+        }
         if (i < t->inlen && b[i] == '~') {
             switch (v) {
             case 1:
@@ -999,6 +1070,10 @@ bool tui_table_key(tui_table *tb, int key, int rows, int height) {
 /* ---- tabs ------------------------------------------------------------ */
 
 bool tui_tabs_key(int key, int *active, int n) {
+    if (key >= '1' && key <= '9' && key - '1' < n) {
+        *active = key - '1';
+        return true;
+    }
     switch (key) {
     case TUI_KEY_RIGHT:
     case TUI_KEY_TAB:
@@ -1039,7 +1114,9 @@ void tui_input_draw(tui *t, tui_rect r, const tui_input *in, tui_style st) {
 bool tui_input_key(tui_input *in, int key) {
     if (!in->focus)
         return false;
-    if (key >= 32 && key < 127) {
+    /* isprint, not an ASCII range: an EBCDIC letter is above 127.  A key
+     * code is above 255, and its low byte could be printable. */
+    if (key >= 0 && key < 256 && isprint((unsigned char)key)) {
         if (in->len + 1 >= (int)sizeof in->buf)
             return true;
         memmove(in->buf + in->pos + 1, in->buf + in->pos,
