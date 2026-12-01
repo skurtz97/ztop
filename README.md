@@ -81,7 +81,9 @@ gets the one-shot text instead, suitable for `grep` and for a shell
 prompt.  The screen is three panes: the left lists the sections of the
 system, the middle the objects in the selected section -- subpools,
 address spaces, processes, data sets, console lines -- and the right
-describes the object under the cursor.  STORAGE folds open into its four
+describes the object under the cursor.  The left pane is a menu: each row
+carries its short code, and typing the code selects it (`1` STORAGE, then
+`1a`..`1d` for its areas).  STORAGE folds open into its four
 areas; it is the only section with children so far.  Below 100 columns
 the detail pane gives way to a popup on `Enter`.
 
@@ -98,10 +100,10 @@ the detail pane gives way to a popup on `Enter`.
 
 | key | |
 | --- | --- |
+| `1`..`9` | the left menu's numbered row (`1` STORAGE, `2` SYSTEM, `3` JOBS, ...) |
+| `a`..`d` | with STORAGE open, its areas (`1a` CSA, `1b` SQA, `1c` LSQA, `1d` PVT) |
 | `TAB`, `Shift-TAB`, `â`/`â` | move between the panes |
-| `1`..`4` | CSA, SQA, LSQA, PVT |
-| `5`..`9`, `0` | SYSTEM, JOBS, PAGING, PROCESSES, FILE SYSTEMS, CONSOLE |
-| `[`, `]`, `â`/`â` in the left pane | previous / next row of the sections pane |
+| `[`, `]`, `â`/`â` in the left menu, wheel | previous / next row; the menu scrolls to keep it in sight |
 | `Enter` | open or fold the STORAGE group, move into the section's list, or open the popup's fields |
 | `p` | pause/resume refresh |
 | `r` | collect now |

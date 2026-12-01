@@ -297,7 +297,12 @@ again with `Enter`, and the four areas are not peer destinations because
 they are one question -- where memory is going -- asked four times.  The
 rows are built from one table per frame (`sec_rows`), so the highlight,
 the up/down keys and the mouse hit-test walk the same list, and a folded
-group costs one key press instead of four.
+group costs one key press instead of four.  Each row carries the code that
+selects it -- `1` for STORAGE, `1a`..`1d` for its areas, `2`.. for the flat
+sections -- printed beside the name and handled through that same table,
+so the number a user reads is the number that works.  The menu has its own
+viewport and scrolls when the rows outgrow the box; the wheel and the
+hit-test use the scrolled position, not the row's index in the table.
 
 Numbers that carry a section sit in the detail pane: the area's
 used/free/mapped/total and its share in use in the threshold colour, with

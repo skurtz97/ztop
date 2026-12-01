@@ -339,11 +339,6 @@ static const char *const sec_names[SEC_COUNT] = {
 /* The collector and the storage code predate the browser and switch on
  * tab and sub; the browser keeps those two derived from the section. */
 static const int sec_tab[SEC_COUNT] = {0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 0};
-/* The digit that names a section; STORAGE itself is reached by folding the
- * group open, so it has none. */
-static const int digit_sec[10] = {SEC_LOG, SEC_CSA,    SEC_SQA,  SEC_LSQA,
-                                  SEC_PVT, SEC_SYSTEM, SEC_JOBS, SEC_PAGING,
-                                  SEC_PS,  SEC_FS};
 static const int sec_sub[SEC_COUNT] = {0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0};
 
 typedef struct app {
@@ -387,6 +382,7 @@ typedef struct app {
     int ntrend[4];
     tui_viewport pvt_vp;
     tui_viewport kv_vp; /* SYSTEM and PAGING rows */
+    tui_viewport sec_vp; /* the left menu's scroll, when it cannot fit */
     pvt_row pvt[VSM_MAX_SUB];
     int npvt;
     uss_ps_list ps;
@@ -858,9 +854,10 @@ enum {
  * cannot be documented in one place and forgotten in the other. */
 static const tui_binding keymap[] = {
     /* panes */
+    {"1-9", "section", "panes", MB_ALL, true},
+    {"1a", "a storage area", "panes", MB_ALL, false},
     {"TAB", "pane", "panes", MB_ALL, true},
     {"S-TAB", "pane", "panes", MB_ALL, false},
-    {"1-0", "section", "panes", MB_ALL, true},
     {"[ ]", "section", "panes", MB_ALL, false},
     {"Enter", "into, details", "panes", MB_ALL, false},
     {":", "command", "panes", MB_ALL, true},
@@ -1858,23 +1855,30 @@ typedef struct secrow {
     const char *name;
     int sec; /**< SEC_COUNT for nothing; the group is SEC_STORAGE */
     int depth;
+    int num;  /* the menu number: 1..9 for a top-level row */
+    char sub; /* 'a'.. under that number, 0 when the row is top level */
 } secrow;
 
+/* A row's code comes from where it sits, not from the section: storage is
+ * 1, its four areas are 1a..1d, and the flat sections follow with 2..7.
+ * The key handler walks this same list, so a code on screen is a code that
+ * moves. */
 static int sec_rows(const app *a, secrow *rows, int max) {
-    static const secrow flat[] = {
-        {"system", SEC_SYSTEM, 0},   {"jobs", SEC_JOBS, 0},
-        {"paging", SEC_PAGING, 0},   {"processes", SEC_PS, 0},
-        {"file systems", SEC_FS, 0}, {"console", SEC_LOG, 0},
+    static const char *const flat[] = {"system",   "jobs",       "paging",
+                                       "processes", "file systems", "console",
     };
-    int n = 0;
+    static const int flat_sec[] = {SEC_SYSTEM, SEC_JOBS, SEC_PAGING,
+                                   SEC_PS,     SEC_FS,   SEC_LOG,
+    };
+    int n = 0, top = 0;
 
     if (n < max)
-        rows[n++] = (secrow){"storage", SEC_STORAGE, 0};
+        rows[n++] = (secrow){"storage", SEC_STORAGE, 0, ++top, 0};
     if (a->sto_open)
         for (int i = 0; i < 4 && n < max; i++)
-            rows[n++] = (secrow){sec_names[i], i, 1};
+            rows[n++] = (secrow){sec_names[i], i, 1, top, (char)('a' + i)};
     for (int i = 0; i < (int)(sizeof flat / sizeof flat[0]) && n < max; i++)
-        rows[n++] = flat[i];
+        rows[n++] = (secrow){flat[i], flat_sec[i], 0, ++top, 0};
     return n;
 }
 
@@ -1901,18 +1905,28 @@ static void sec_step(app *a, int d) {
 static void draw_sections(tui *t, app *a, tui_rect r) {
     secrow rows[SEC_COUNT + 1];
     int n = sec_rows(a, rows, SEC_COUNT + 1);
-    int i = 0;
 
-    for (; i < n && i < r.h; i++) {
+    a->sec_vp.sel = sec_index(a);
+    tui_viewport_clamp(&a->sec_vp, n, r.h);
+    for (int i = a->sec_vp.top; i < n && i < a->sec_vp.top + r.h; i++) {
         bool on = a->sec == rows[i].sec && a->pane == 0;
-        int x = r.x + rows[i].depth * 2;
-        int w = r.w - rows[i].depth * 2;
+        int y = r.y + (i - a->sec_vp.top);
+        int x = r.x + rows[i].depth * 2 + 3;
+        int w = r.w - rows[i].depth * 2 - 3;
+        char code[8];
 
+        if (rows[i].sub != 0)
+            (void)snprintf(code, sizeof code, "%d%c", rows[i].num,
+                           rows[i].sub);
+        else
+            (void)snprintf(code, sizeof code, "%d", rows[i].num);
+        tui_printf(t, r.x + rows[i].depth * 2, y, 3,
+                   on ? TUI_TAB_ON : TUI_META, "%s", code);
         if (rows[i].sec == SEC_STORAGE)
-            tui_printf(t, x, r.y + i, w, on ? TUI_TAB_ON : TUI_ACCENT, "%s %s",
+            tui_printf(t, x, y, w, on ? TUI_TAB_ON : TUI_ACCENT, "%s %s",
                        a->sto_open ? "-" : "+", rows[i].name);
         else
-            tui_printf(t, x, r.y + i, w, on ? TUI_TAB_ON : TUI_PLAIN, "%s",
+            tui_printf(t, x, y, w, on ? TUI_TAB_ON : TUI_PLAIN, "%s",
                        rows[i].name);
     }
 }
@@ -2039,9 +2053,18 @@ static bool mouse_event(tui_app *ui, const tui_msg *m) {
     int row;
 
     if (mo->button == 64 || mo->button == 65) {
+        int dir = mo->button == 64 ? -1 : 1;
+
         if (tui_rect_hit(p.mid, mo->x, mo->y)) {
             a->pane = 1;
-            wheel(a, mo->button == 64 ? -1 : 1, pane_body(p.mid).h);
+            wheel(a, dir, pane_body(p.mid).h);
+        } else if (tui_rect_hit(p.left, mo->x, mo->y)) {
+            secrow rows[SEC_COUNT + 1];
+            int n = sec_rows(a, rows, SEC_COUNT + 1);
+
+            tui_viewport_move(&a->sec_vp, dir, n, pane_body(p.left).h);
+            if (a->sec_vp.sel < n)
+                set_sec(a, rows[a->sec_vp.sel].sec);
         }
         return true;
     }
@@ -2050,7 +2073,7 @@ static bool mouse_event(tui_app *ui, const tui_msg *m) {
     if (tui_rect_hit(p.left, mo->x, mo->y)) {
         secrow rows[SEC_COUNT + 1];
         int n = sec_rows(a, rows, SEC_COUNT + 1);
-        int i = mo->y - pane_body(p.left).y;
+        int i = a->sec_vp.top + (mo->y - pane_body(p.left).y);
 
         if (i < 0 || i >= n)
             return false;
@@ -2194,9 +2217,27 @@ static bool update(tui_app *ui, const tui_msg *m) {
             a->pane = 0;
         return true;
     }
-    if (m->key >= '0' && m->key <= '9') {
-        set_sec(a, digit_sec[m->key - '0']);
-        return true;
+    /* A menu code picks its row: a digit the top level, a letter one of
+     * the open group's areas (1a..1d).  The rows are the same table the
+     * pane draws, so the code cannot point at a section that is not on
+     * screen. */
+    if ((m->key >= '1' && m->key <= '9') ||
+        (m->key >= 'a' && m->key <= 'd')) {
+        secrow rows[SEC_COUNT + 1];
+        int n = sec_rows(a, rows, SEC_COUNT + 1);
+
+        for (int i = 0; i < n; i++) {
+            bool digit = m->key >= '1' && m->key <= '9';
+            bool hit = digit ? rows[i].sub == 0 && rows[i].num == m->key - '0'
+                             : rows[i].sub == (char)m->key;
+
+            if (hit) {
+                set_sec(a, rows[i].sec);
+                a->sec_vp.sel = i;
+                return true;
+            }
+        }
+        return false;
     }
     if (m->key == '[' || m->key == ']') {
         sec_step(a, m->key == ']' ? 1 : -1);
