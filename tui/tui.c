@@ -970,13 +970,13 @@ bool tui_viewport_key(tui_viewport *v, int key, int rows, int height) {
 /* A proportional thumb on the last free column, only when there is more to
  * see than fits. */
 static void draw_scrollbar(tui *t, tui_rect r, int rows, int top, int height) {
-    int x = r.x + r.w;
+    int x = r.x + r.w - 1;
     int thumb_h, max_top, thumb_y;
 
     if (rows <= height || r.w <= 2)
         return;
     if (x >= t->w)
-        x = r.x + r.w - 1;
+        x = t->w - 1;
     thumb_h = height * height / rows;
     if (thumb_h < 1)
         thumb_h = 1;
@@ -994,18 +994,23 @@ void tui_table_draw(tui *t, tui_rect r, const tui_table *tb, int rows,
                     tui_cell_fn cell, tui_rowstyle_fn rowstyle, void *ctx) {
     int x = r.x;
     int height = r.h - 1;
+    int bodyw = r.w;
     char buf[TUI_CELL_MAX];
 
     if (r.w <= 0 || r.h <= 0)
         return;
-    tui_fill(t, r.x, r.y, r.w, 1, ' ', TUI_LABEL);
-    for (int c = 0; c < tb->ncols && x < r.x + r.w; c++) {
+    /* A scrollbar takes the table's last column, so the frame it sits in
+     * stays a frame. */
+    if (rows > height && bodyw > 1)
+        bodyw--;
+    tui_fill(t, r.x, r.y, bodyw, 1, ' ', TUI_LABEL);
+    for (int c = 0; c < tb->ncols && x < r.x + bodyw; c++) {
         int w = tb->cols[c].width;
         char up[32];
         size_t n;
 
-        if (w > r.x + r.w - x)
-            w = r.x + r.w - x;
+        if (w > r.x + bodyw - x)
+            w = r.x + bodyw - x;
         n = strlen(tb->cols[c].title);
         if (n >= sizeof up)
             n = sizeof up - 1;
@@ -1036,16 +1041,16 @@ void tui_table_draw(tui *t, tui_rect r, const tui_table *tb, int rows,
             tui_style fs = st;
 
             fs.bg = TUI_SEL_BG;
-            tui_fill(t, r.x, y, r.w, 1, ' ', fs);
+            tui_fill(t, r.x, y, bodyw, 1, ' ', fs);
             st = fs;
         } else {
-            tui_fill(t, r.x, y, r.w, 1, ' ', TUI_PLAIN);
+            tui_fill(t, r.x, y, bodyw, 1, ' ', TUI_PLAIN);
         }
-        for (int c = 0; c < tb->ncols && x < r.x + r.w; c++) {
+        for (int c = 0; c < tb->ncols && x < r.x + bodyw; c++) {
             int w = tb->cols[c].width;
 
-            if (w > r.x + r.w - x)
-                w = r.x + r.w - x;
+            if (w > r.x + bodyw - x)
+                w = r.x + bodyw - x;
             buf[0] = '\0';
             if (cell != nullptr)
                 cell(ctx, row, c, buf, sizeof buf);
