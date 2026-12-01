@@ -38,6 +38,12 @@ Note: z/OS exposes SUSv4 and POSIX 2008 symbols through `-D_POSIX_C_SOURCE=20080
 * If 64-bit mode is selected, ensure the 64-bit Language Environment runtime libraries (`CEE.SCEERUN2`, including `CELQLIB`, etc.) are placed in the dynamic LPA (`SETPROG LPA,ADD...`) to eliminate per-process DLL relocation overhead.
 * 24-bit and 31-bit system routines (such as AMODE 31 system macros or catalog services) called from 64-bit code must be bridged through dedicated thunk layers and separate assembler stubs.
 
+### 1.4 Target Platform and Verification
+* z/OS is the target platform. A program that reads MVS control blocks, calls z/OS services or depends on the EBCDIC character set runs on z/OS and nowhere else, and its behaviour is verified there.
+* The Linux build is a co-development aid: it keeps the sources warning-free for both compilers and lets the sanitizers (ASan/UBSan, and valgrind) run between z/OS runs. A test that passes only on Linux has proved something about the C, not about the program.
+* The memory check of record is Language Environment's. Run the program under `RPTOPTS(ON) HEAPCHK(ON)`, keep the storage report, and compare every mode with the previous run: a get that is never freed is a defect even when the Linux run is silent, because the sanitizers do not see the Language Environment heap.
+* Where the sources must still compile off z/OS for that build, the z/OS-only half sits behind `#ifdef __MVS__`. That guard exists for the co-development build; it is not a portability claim, and it is not a place to add a second operating system.
+
 ## 2. Type Definitions and Naming Conventions
 
 ### 2.1 Struct and Enum Declarations
@@ -142,8 +148,8 @@ Formatting is strictly enforced via `.clang-format` based on LLVM style:
 
 ### 5.1 Dual-Encoding Awareness (ASCII and EBCDIC)
 Projects build in ASCII mode (`-fzos-le-char-mode=ascii`, CCSID 819 / ISO8859-1) or native EBCDIC mode (CCSID 1047):
-* No in-band control markers: Never use byte values in the `0x80`â`0xFF` range as internal state flags; in IBM-1047, `0x81` represents the letter `'a'`.
-* Non-contiguous alphabet safety: In EBCDIC, letters `a`â`z` and `A`â`Z` are not contiguous. Never perform pointer or integer arithmetic assuming sequential alphabetic values. Character classification must always use standard `<ctype.h>` functions (`isalpha`, `isdigit`, `isspace`).
+* No in-band control markers: Never use byte values in the `0x80`-`0xFF` range as internal state flags; in IBM-1047, `0x81` represents the letter `'a'`.
+* Non-contiguous alphabet safety: In EBCDIC, letters `a`-`z` and `A`-`Z` are not contiguous. Never perform pointer or integer arithmetic assuming sequential alphabetic values. Character classification must always use standard `<ctype.h>` functions (`isalpha`, `isdigit`, `isspace`).
 * Character literals: Always write character literals (`'a'`, `'\n'`), never hexadecimal ASCII numeric literals.
 * Control codes: Where terminal or protocol escapes are required, abstract the values (e.g., via `charset.h`) so appropriate ASCII (`0x1B`) or EBCDIC sequences are selected at compile time.
 
@@ -151,7 +157,7 @@ Projects build in ASCII mode (`-fzos-le-char-mode=ascii`, CCSID 819 / ISO8859-1)
 * Tagging: On z/OS UNIX, source code and text files are tagged ISO8859-1 (`chtag -t -c ISO8859-1`).
 * Runtime Conversion: Use `fcntl(fd, F_CONTROL_CVT, ...)` to manage programmatic conversion.
 * ASCII Build Tagging Rule: In ASCII builds, newly created text files, pipes, and inherited stdout must be explicitly tagged IBM-1047 with programmatic conversion enabled so standard z/OS tools read them correctly.
-* zopen conventions: Wherever possible, character conversion follows the zopen community's guidance â a file created in ASCII mode is tagged ISO8859-1 (CCSID 819) at open time via `setccsid()`/`__fchattr()`, the call is double-guarded with `#ifdef __MVS__` and `#if (__CHARSET_LIB == 1)`, and the same tagging is applied from the shell with `chtag -tc819`. See [zopen community â C pipe, C open do not tag newly created file descriptors](https://zopen.community/Guides/CommonSolutions#c-pipe-c-open-do-not-tag-newly-created-file-descriptors).
+* zopen conventions: Wherever possible, character conversion follows the zopen community's guidance -- a file created in ASCII mode is tagged ISO8859-1 (CCSID 819) at open time via `setccsid()`/`__fchattr()`, the call is double-guarded with `#ifdef __MVS__` and `#if (__CHARSET_LIB == 1)`, and the same tagging is applied from the shell with `chtag -tc819`. See [zopen community -- C pipe, C open do not tag newly created file descriptors](https://zopen.community/Guides/CommonSolutions#c-pipe-c-open-do-not-tag-newly-created-file-descriptors).
 
 ### 5.3 System Data Areas and Control Blocks
 * Reading MVS Control Blocks:
@@ -159,6 +165,32 @@ Projects build in ASCII mode (`-fzos-le-char-mode=ascii`, CCSID 819 / ISO8859-1)
   * Never cast raw memory stream offsets directly to structs.
   * Offsets must be pinned by `static_assert` matching IBM macro specifications.
 * Multi-byte Fields: All multi-byte integers stored in MVS data areas are big-endian. Read them explicitly using big-endian byte reconstruction or validated `memcpy`.
+
+### 5.4 Alignment and Packing of Control-Block Structures
+A structure that mirrors an MVS data area is a claim about storage the program does not own. The compiler is free to pad between members and at the end, so the claim is checked by the compiler, not trusted.
+
+* Default layout: members are aligned on their natural boundary, a structure ends on its natural boundary, and the alignment of a structure is that of its strictest member. Padding therefore appears wherever the documented block has none (`z/OS XL C/C++ Language Reference`, `#pragma pack`, "Defaults").
+* Pin the layout with `static_assert`: every field the code reads gets `static_assert(offsetof(type, field) == X, "type.field")`, and every interface size gets `static_assert(sizeof(type) == Y)`. Where the documented block does not include the compiler's trailing padding, assert the offset just past the last field instead of `sizeof`.
+* State the alignment in the source even when the compiler's natural alignment already satisfies it. The alignment belongs to the interface, not to the current member list, so writing it records the requirement where the next editor will read it, and the build fails if a member change takes it away. This is code as documentation, and it is required rather than optional:
+
+```c
+typedef struct os31_blk {
+    uint32_t parm[3];                  /**< +0   3-word OS parameter list */
+    alignas(4) unsigned char save[72]; /**< +12  72-byte save area */
+    unsigned char reason[4];           /**< +84  CSI reason area */
+    uint64_t regs[16];                 /**< +88  caller's R14..R13 */
+    /* ... */
+} os31_blk;
+
+static_assert(alignof(os31_blk) == 8, "os31_blk: STMG stores doublewords");
+static_assert(offsetof(os31_blk, save) == 12, "os31_blk.save");
+```
+
+* `alignas` can only raise alignment, never lower it. Where the documented block has no padding and the compiler would insert some, the gap is stated explicitly: a reserved `unsigned char` member covering the documented unused bytes keeps every later offset checkable and readable, and a packed structure with `static_assert(alignof(type) == 1)` is the fallback when the block really is byte-dense. `#pragma pack` applies to every aggregate that follows it in the file and cannot be scoped to one type; do not use it in a header other structures share.
+* Packed and non-packed structures are different, incompatible types: they cannot be assigned to each other or passed where the other is expected (`z/OS XL C/C++ Language Reference`, "Compatibility of structures, unions, and enumerations"). An interface that crosses C and HLASM, or two translation units, therefore has to agree on the packing as well as on the field order.
+* Never cast a pointer to a structure over a data area and dereference it. Bytes read from a data area, a buffer or a stream carry no alignment guarantee, and the structure's alignment requirement is a promise the data area never made; copy them out with `memcpy` into a local first (Â§4.1, Â§5.3). A packed overlay is the exception, and only when its accessors copy bytes rather than trusting the overlay's own layout.
+* An object handed to an OS service or an AMODE 24/31/64 routine is aligned for that interface: `alignas` on the object, plus a `static_assert` on `alignof`. A 72-byte save area starts on a word boundary; a save area of 144 bytes or more starts on a doubleword boundary (`MVS Programming: Assembler Services Guide`, "Caller-provided save area").
+* z/OS accepts an alignment attribute of at most 8 bytes in 32-bit mode and 16 bytes in 64-bit mode; a larger value is a compile error (`z/OS XL C/C++ Language Reference`, "The aligned variable attribute").
 
 ## 6. Assembler (HLASM) Integration Standards
 
