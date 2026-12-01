@@ -113,7 +113,7 @@ the detail pane gives way to a popup on `Enter`.
 | `s`, `S` | next sort column, reverse it (the header shows both) |
 | `t` | in the private area: fold the subpools by owning TCB |
 | `/` | filter the table (`Enter` keeps it, `ESC` clears it) |
-| `:` | focus the command line on the last row: `csa` `sqa` `lsqa` `pvt` `sys` `jobs` `page` `ps` `fs` `fold` `pause` `help` `quit` |
+| `:` | focus the command line on the last row: `csa` `sqa` `lsqa` `pvt` `sys` `jobs` `page` `ps` `fs` `log` `sort <column>` `filter <text>` `interval <seconds>` `refresh` `fold` `pause` `help` `quit` |
 | `?` | help |
 | `q` | quit |
 
@@ -122,7 +122,11 @@ sections does not lose your place; a filter survives a section switch, and
 `ESC` on the filter line removes it.  The status line shows the subpool or
 address space under the cursor.  The command line is always the last row:
 `:` puts the cursor in it, `Enter` runs the command and gives the keys back
-to the panes, and the text stays there until the next command.  The design,
+to the panes, and the text stays there until the next command.  `Tab`
+completes the name it can, and the row above the line lists what the name
+could still become, or the one match's argument and help, or the reason
+the last command did nothing; a unique match also shows the rest of its
+name greyed where the cursor would leave it.  The design,
 including why the data sources are what they are, is in
 [DESIGN.md](DESIGN.md); the coding standards are in
 [C-PROGRAMMING-STANDARDS.md](C-PROGRAMMING-STANDARDS.md).

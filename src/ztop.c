@@ -376,6 +376,7 @@ typedef struct app {
     tui_input cin;
     bool filtering;
     bool commanding;
+    char note[96]; /* what the last command rejected, until the next key */
     int sub_rows;
     int job_rows;
     unsigned char trend[4][32]; /* per-area use%, newest last */
@@ -1352,54 +1353,278 @@ static void filter_changed(app *a) {
     a->jobs.vp.top = 0;
 }
 
+/* ---- the command line ---- */
+
+/* One row per command.  The run path, Tab completion and the hint row all
+ * read this table, so a name cannot be in one and missing from another.
+ * A sec of 0 or more is a section; a negative sec is one of the ACT_*
+ * actions below, so those values must all stay negative. */
+enum {
+    ACT_SORT = -1,
+    ACT_FILTER = -2,
+    ACT_INTERVAL = -3,
+    ACT_REFRESH = -4,
+    ACT_FOLD = -5,
+    ACT_PAUSE = -6,
+    ACT_HELP = -7,
+    ACT_QUIT = -8,
+};
+
+typedef struct command {
+    const char *name;
+    const char *alias; /* an older spelling, still accepted */
+    const char *arg;   /* what follows the name, "" if nothing */
+    const char *help;
+    int sec;
+} command;
+
+static const command commands[] = {
+    {"csa", nullptr, "", "the CSA subpools", SEC_CSA},
+    {"sqa", nullptr, "", "the SQA subpools", SEC_SQA},
+    {"lsqa", nullptr, "", "the LSQA subpools", SEC_LSQA},
+    {"pvt", nullptr, "", "the private-area subpools", SEC_PVT},
+    {"sys", "system", "", "system, IPL and real storage", SEC_SYSTEM},
+    {"jobs", "da", "", "address spaces", SEC_JOBS},
+    {"page", "paging", "", "auxiliary storage", SEC_PAGING},
+    {"ps", nullptr, "", "processes", SEC_PS},
+    {"fs", nullptr, "", "file systems", SEC_FS},
+    {"log", "console", "", "the MCS console (-c)", SEC_LOG},
+    {"sort", nullptr, "<column>", "sort this table", ACT_SORT},
+    {"filter", nullptr, "<text>", "filter, empty clears", ACT_FILTER},
+    {"interval", nullptr, "<seconds>", "refresh 1..60 s", ACT_INTERVAL},
+    {"refresh", nullptr, "", "collect now", ACT_REFRESH},
+    {"fold", nullptr, "", "fold the private area by TCB", ACT_FOLD},
+    {"pause", nullptr, "", "pause or resume", ACT_PAUSE},
+    {"help", nullptr, "", "keys and sections", ACT_HELP},
+    {"quit", "q", "", "leave ztop", ACT_QUIT},
+};
+enum { COMMAND_COUNT = (int)(sizeof commands / sizeof commands[0]) };
+
+static const command *command_of(const char *word) {
+    for (int i = 0; i < COMMAND_COUNT; i++)
+        if (strcmp(word, commands[i].name) == 0 ||
+            (commands[i].alias != nullptr &&
+             strcmp(word, commands[i].alias) == 0))
+            return &commands[i];
+    return nullptr;
+}
+
+/* The names that start with p: how many, the first, and the longest prefix
+ * they share.  Tab inserts the prefix; the hint row lists the matches. */
+static const command *command_prefix(const char *p, size_t plen,
+                                     size_t *common, int *count) {
+    const command *first = nullptr;
+    size_t lcp = 0;
+
+    *count = 0;
+    *common = 0;
+    for (int i = 0; i < COMMAND_COUNT; i++) {
+        const char *name = commands[i].name;
+
+        if (plen > 0 && strncmp(name, p, plen) != 0)
+            continue;
+        if (*count == 0) {
+            first = &commands[i];
+            lcp = strlen(name);
+        } else {
+            size_t k = 0;
+
+            while (k < lcp && name[k] == first->name[k])
+                k++;
+            lcp = k;
+        }
+        (*count)++;
+    }
+    if (*count > 0)
+        *common = lcp;
+    return first;
+}
+
+/* Tab completes the command word: the shared prefix of every match, or the
+ * one match and its space.  Only at the end of the line, and only the
+ * word: splitting an argument is a different feature. */
+static void complete_command(app *a) {
+    tui_input *in = &a->cin;
+    const command *first;
+    size_t common, plen;
+    int count;
+
+    plen = strcspn(in->buf, " ");
+    if (in->buf[plen] != '\0' || in->pos != in->len)
+        return;
+    first = command_prefix(in->buf, plen, &common, &count);
+    if (count == 0)
+        return;
+    if (count == 1) {
+        (void)snprintf(in->buf, sizeof in->buf, "%s ", first->name);
+    } else {
+        for (size_t i = plen; i < common; i++)
+            in->buf[i] = first->name[i];
+        in->buf[common] = '\0';
+    }
+    in->len = (int)strlen(in->buf);
+    in->pos = in->len;
+}
+
+/* The row above the command line while it has the keys: the one match with
+ * its argument and help, or the names that still fit. */
+static void draw_cmd_hint(tui *t, const app *a) {
+    const char *typed = a->cin.buf;
+    size_t plen = strcspn(typed, " ");
+    const command *first;
+    size_t common;
+    int count, x = 1;
+
+    tui_fill(t, 0, t->h - 2, t->w, 1, ' ', TUI_BAR);
+    first = command_prefix(typed, plen, &common, &count);
+    if (count == 1 && typed[plen + strspn(typed + plen, " ")] == '\0') {
+        char line[64];
+
+        (void)snprintf(line, sizeof line, "%s %s", first->name, first->arg);
+        tui_printf(t, 1, t->h - 2, t->w - 2, TUI_ACCENT, "%s", line);
+        tui_printf(t, 2 + (int)strlen(line), t->h - 2, t->w - 2, TUI_META,
+                   "%s", first->help);
+        return;
+    }
+    if (count == 0) {
+        tui_printf(t, 1, t->h - 2, t->w - 2,
+                   typed[0] == '\0' ? TUI_META : TUI_BAD,
+                   typed[0] == '\0' ? "Tab completes, Enter runs"
+                                    : "no such command");
+        return;
+    }
+    for (int i = 0; i < COMMAND_COUNT; i++) {
+        int n = (int)strlen(commands[i].name) + 1;
+
+        if (strncmp(commands[i].name, typed, plen) != 0)
+            continue;
+        if (x + n >= t->w)
+            break;
+        tui_printf(t, x, t->h - 2, n, TUI_KEYCAP, "%s", commands[i].name);
+        x += n;
+    }
+}
+
+/* sort <column>: the same tables the s key cycles, named so a command can
+ * ask for one column.  An unknown or missing column prints what there is. */
+static void sort_command(app *a, const char *arg) {
+    bool sto = a->sec <= SEC_PVT;
+    const char *const *names;
+    int n, *key;
+    size_t off;
+
+    if (!sto && a->sec != SEC_JOBS) {
+        (void)snprintf(a->note, sizeof a->note,
+                       "sort: only storage and jobs have columns");
+        return;
+    }
+    names = sto ? sub_sort_names : job_sort_names;
+    n = sto ? SS_COUNT : JS_COUNT;
+    key = sto ? &a->sub_sort : &a->job_sort;
+    for (int i = 0; i < n; i++)
+        if (strcmp(arg, names[i]) == 0) {
+            *key = i;
+            if (sto)
+                a->sub_dir = 1;
+            else
+                a->job_dir = 1;
+            return;
+        }
+    off = (size_t)snprintf(a->note, sizeof a->note, "sort:");
+    for (int i = 0; i < n && off < sizeof a->note; i++)
+        off += (size_t)snprintf(a->note + off, sizeof a->note - off, " %s",
+                                names[i]);
+}
+
+static void interval_command(app *a, const char *arg) {
+    char *end;
+    long v = strtol(arg, &end, 10);
+
+    if (*arg == '\0' || *end != '\0' || v < 1 || v > 60) {
+        (void)snprintf(a->note, sizeof a->note, "interval: 1 to 60 seconds");
+        return;
+    }
+    a->interval = (int)v;
+    a->tapp->tick_ms = a->interval * 1000;
+    (void)snprintf(a->note, sizeof a->note, "interval %d s", a->interval);
+}
+
+/* filter <text>: the same buffer the / line edits, so a command and a
+ * filter keystroke cannot disagree.  Empty text clears it. */
+static void filter_command(app *a, const char *arg) {
+    (void)snprintf(a->fin.buf, sizeof a->fin.buf, "%s", arg);
+    a->fin.len = (int)strlen(a->fin.buf);
+    a->fin.pos = a->fin.len;
+    filter_changed(a);
+    if (arg[0] == '\0')
+        (void)snprintf(a->note, sizeof a->note, "filter cleared");
+    else
+        (void)snprintf(a->note, sizeof a->note, "filter %s", arg);
+}
+
 static void run_command(app *a, const char *cmd) {
-    char c[32];
-    char *p = c;
-    size_t n;
-    int sec = -1;
+    char c[64];
+    char word[16];
+    char *arg;
+    const command *hit;
+    size_t n, alen;
 
     (void)snprintf(c, sizeof c, "%s", cmd);
     for (char *q = c; *q != '\0'; q++)
         *q = (char)tolower((unsigned char)*q);
-    while (*p == ' ')
-        p++;
-    n = strlen(p);
-    while (n > 0 && p[n - 1] == ' ')
-        p[--n] = '\0';
+    arg = c;
+    while (*arg == ' ')
+        arg++;
+    n = strcspn(arg, " ");
+    if (n == 0 || n >= sizeof word) {
+        (void)snprintf(a->note, sizeof a->note, "no such command");
+        return;
+    }
+    (void)memcpy(word, arg, n);
+    word[n] = '\0';
+    arg += n;
+    while (*arg == ' ')
+        arg++;
+    alen = strlen(arg);
+    while (alen > 0 && arg[alen - 1] == ' ')
+        arg[--alen] = '\0';
 
-    if (strcmp(p, "csa") == 0)
-        sec = SEC_CSA;
-    else if (strcmp(p, "sqa") == 0)
-        sec = SEC_SQA;
-    else if (strcmp(p, "lsqa") == 0)
-        sec = SEC_LSQA;
-    else if (strcmp(p, "pvt") == 0)
-        sec = SEC_PVT;
-    else if (strcmp(p, "sys") == 0 || strcmp(p, "system") == 0)
-        sec = SEC_SYSTEM;
-    else if (strcmp(p, "jobs") == 0 || strcmp(p, "da") == 0)
-        sec = SEC_JOBS;
-    else if (strcmp(p, "page") == 0 || strcmp(p, "paging") == 0)
-        sec = SEC_PAGING;
-    else if (strcmp(p, "ps") == 0)
-        sec = SEC_PS;
-    else if (strcmp(p, "fs") == 0)
-        sec = SEC_FS;
-    else if (strcmp(p, "log") == 0 || strcmp(p, "console") == 0)
-        sec = SEC_LOG;
-    else if (strcmp(p, "fold") == 0) {
+    hit = command_of(word);
+    if (hit == nullptr) {
+        (void)snprintf(a->note, sizeof a->note, "no such command: %s", word);
+        return;
+    }
+    if (hit->sec >= 0) {
+        set_sec(a, hit->sec);
+        a->pane = 1;
+        return;
+    }
+    switch (hit->sec) {
+    case ACT_SORT:
+        sort_command(a, arg);
+        break;
+    case ACT_FILTER:
+        filter_command(a, arg);
+        break;
+    case ACT_INTERVAL:
+        interval_command(a, arg);
+        break;
+    case ACT_REFRESH:
+        collect(a);
+        break;
+    case ACT_FOLD:
         set_sec(a, SEC_PVT);
         a->pvt_fold = !a->pvt_fold;
-    } else if (strcmp(p, "pause") == 0) {
+        break;
+    case ACT_PAUSE:
         a->paused = !a->paused;
-    } else if (strcmp(p, "help") == 0) {
+        break;
+    case ACT_HELP:
         a->help = true;
-    } else if (strcmp(p, "quit") == 0 || strcmp(p, "q") == 0) {
+        break;
+    case ACT_QUIT:
         a->tapp->quit = true;
-    }
-    if (sec >= 0) {
-        set_sec(a, sec);
-        a->pane = 1;
+        break;
     }
 }
 
@@ -1983,7 +2208,9 @@ static void view(void *model, tui *t) {
     if (a->help)
         draw_help(t);
     status_right(a, right_text, sizeof right_text);
-    if (a->filtering) {
+    if (a->commanding) {
+        draw_cmd_hint(t, a);
+    } else if (a->filtering) {
         tui_put(t, 0, t->h - 2, "/", 1, TUI_KEYCAP);
         tui_input_draw(t, (tui_rect){1, t->h - 2, t->w - 1, 1}, &a->fin,
                        TUI_BAR);
@@ -1991,8 +2218,11 @@ static void view(void *model, tui *t) {
         int n = (int)strlen(right_text);
 
         tui_fill(t, 0, t->h - 2, t->w, 1, ' ', TUI_BAR);
-        tui_keymap_footer(t, 0, t->h - 2, t->w - 20, keymap, KEYMAP_COUNT,
-                          a->sec);
+        if (a->note[0] != '\0')
+            tui_printf(t, 1, t->h - 2, t->w - 21, TUI_WARN, "%s", a->note);
+        else
+            tui_keymap_footer(t, 0, t->h - 2, t->w - 20, keymap, KEYMAP_COUNT,
+                              a->sec);
         if (n > 0)
             tui_printf(t, t->w - 1 - n, t->h - 2, n, TUI_PLAIN, "%s",
                        right_text);
@@ -2001,6 +2231,18 @@ static void view(void *model, tui *t) {
     tui_fill(t, 0, t->h - 1, t->w, 1, ' ', TUI_BAR);
     tui_put(t, 0, t->h - 1, ":", 1, TUI_KEYCAP);
     tui_input_draw(t, (tui_rect){1, t->h - 1, t->w - 1, 1}, &a->cin, TUI_BAR);
+    /* A unique match is shown greyed where Tab would finish it. */
+    if (a->commanding && a->cin.pos == a->cin.len) {
+        size_t plen = strcspn(a->cin.buf, " ");
+        const command *first;
+        size_t common;
+        int count;
+
+        first = command_prefix(a->cin.buf, plen, &common, &count);
+        if (count == 1 && first->name[plen] != '\0')
+            tui_printf(t, 2 + a->cin.len, t->h - 1, t->w - 2 - a->cin.len,
+                       TUI_META, "%s", first->name + a->cin.len);
+    }
 }
 
 static bool parse_areas(const char *s, unsigned int *mask) {
@@ -2140,6 +2382,7 @@ static bool update(tui_app *ui, const tui_msg *m) {
         return mouse_event(ui, m);
     if (m->type != TUI_MSG_KEY)
         return false;
+    a->note[0] = '\0'; /* the last command's answer lasts one key */
 
     if (a->filtering || a->commanding) {
         tui_input *in = a->filtering ? &a->fin : &a->cin;
@@ -2161,6 +2404,8 @@ static bool update(tui_app *ui, const tui_msg *m) {
             }
             a->filtering = false;
             a->commanding = false;
+        } else if (a->commanding && m->key == TUI_KEY_TAB) {
+            complete_command(a);
         } else {
             (void)tui_input_key(in, m->key);
             if (a->filtering)
