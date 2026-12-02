@@ -52,6 +52,7 @@ ZR_PL    EQU   296                 256-byte MF=(E) macro parm list
 ZOP_ACT  EQU   0
 ZOP_GET  EQU   1
 ZOP_DEA  EQU   2
+ZOP_CMD  EQU   3
 *
          LGR   R0,R12              all 64 bits of caller's R12
          BALR  R12,R0              the base, and only now: BALR puts
@@ -82,6 +83,8 @@ BODY     DS    0H
          BE    CHKAUTH
          CHI   R3,ZOP_DEA
          BE    CHKAUTH
+         CHI   R3,ZOP_CMD
+         BE    CHKAUTH
          LA    R3,4               unknown request
          B     BACK
 *
@@ -97,7 +100,9 @@ CHKAUTH  DS    0H
          BE    DOACT
          CHI   R3,ZOP_GET
          BE    DOGET
-         B     DODEACT
+         CHI   R3,ZOP_DEA
+         BE    DODEACT
+         B     DOCMD
 *
 * ACTIVATE, in primary space mode: MCSOPER does not need AR mode.
 * MCSCSA and MCSCSAA are output areas: the service writes the address
@@ -193,6 +198,28 @@ DODEACT  DS    0H
          MODESET MODE=PROB
          B     BACKRC
 *
+* CMD: issue an MVS operator command via MGCRE (SA23-1374 ch. 11).
+* ZR_BUF points to a 2-byte length + up to 126 bytes of command text;
+* ZR_CONS points to the 4-byte active console ID (loaded by value into
+* R6, as MGCRE CONSID=(reg) takes the 4-byte ID itself).
+*
+DOCMD    DS    0H
+         MODESET MODE=SUP
+         LTR   R15,R15
+         BNZ   NORIGHTS
+         L     R5,ZR_BUF(,R11)     R5 -> 2-byte len + command text
+         L     R6,ZR_CONS(,R11)    R6 -> 4-byte console ID
+         L     R6,0(,R6)           R6 = 4-byte console ID value
+         LA    R10,ZR_PL(,R11)     reentrant MF=(E) plist below 2 GB
+         MVC   0(MGCRELEN,R10),MGCREL
+         MGCRE TEXT=(R5),                                              X
+               CONSID=(R6),                                            X
+               MF=(E,(R10))
+         ST    R15,ZR_RC(,R11)
+         ST    R0,ZR_RSN(,R11)
+         MODESET MODE=PROB
+         B     BACKRC
+*
 * Returns.  NORIGHTS is a TESTAUTH or MODESET refusal: ZR_RC = 12,
 * ZR_RSN = the service return code (4 from TESTAUTH when not APF).
 *
@@ -224,6 +251,8 @@ BACK     DS    0H
          BR    R14
 *
 * Constants (read-only).
+MGCREL   MGCRE MF=L
+MGCRELEN EQU   *-MGCREL
 QLIMVAL  DC    F'2000'             messages the console may queue
 ZMCS_RC_QUEUED EQU 4               message returned, queueing suspended
 *
