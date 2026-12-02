@@ -77,13 +77,27 @@ BODY     DS    0H
          LAE   R11,R0(R0,R2)       AR11 = 0 too
          L     R3,ZR_OP(,R11)
          CHI   R3,ZOP_ACT
+         BE    CHKAUTH
+         CHI   R3,ZOP_GET
+         BE    CHKAUTH
+         CHI   R3,ZOP_DEA
+         BE    CHKAUTH
+         LA    R3,4               unknown request
+         B     BACK
+*
+* Check APF authorization before MODESET so an unauthorized run (no
+* extattr +a, or on a NOSETUID filesystem) returns rc 12 instead of
+* abending S047 (SA23-1375 TESTAUTH: AMODE 31, primary, R2..R13 kept).
+*
+CHKAUTH  DS    0H
+         TESTAUTH FCTN=1
+         LTR   R15,R15
+         BNZ   NORIGHTS
+         CHI   R3,ZOP_ACT
          BE    DOACT
          CHI   R3,ZOP_GET
          BE    DOGET
-         CHI   R3,ZOP_DEA
-         BE    DODEACT
-         LA    R3,4               unknown request
-         B     BACK
+         B     DODEACT
 *
 * ACTIVATE, in primary space mode: MCSOPER does not need AR mode.
 * MCSCSA and MCSCSAA are output areas: the service writes the address
@@ -179,11 +193,11 @@ DODEACT  DS    0H
          MODESET MODE=PROB
          B     BACKRC
 *
-* Returns.  NORIGHTS is the MODESET refusal: an unauthorized program
-* never gets here, the restricted SVC ends the task with S047.
+* Returns.  NORIGHTS is a TESTAUTH or MODESET refusal: ZR_RC = 12,
+* ZR_RSN = the service return code (4 from TESTAUTH when not APF).
 *
 NORIGHTS DS    0H
-         ST    R15,ZR_RSN(,R11)   the MODESET reason
+         ST    R15,ZR_RSN(,R11)   TESTAUTH / MODESET return code
          LA    R3,12
          ST    R3,ZR_RC(,R11)
          B     BACK
