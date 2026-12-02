@@ -96,14 +96,16 @@ DOACT    DS    0H
          BNZ   NORIGHTS
          L     R5,ZR_NAME(,R11)   NAME and TERMNAME
          L     R6,ZR_CONS(,R11)   CONSID, out
+         LA    R4,ZR_CSA(,R11)    MCSCSA output field address
+         LA    R3,ZR_ALET(,R11)   MCSCSAA output field address
          LA    R10,ZR_PL(,R11)    reentrant MF=(E) plist below 2 GB
          MCSOPER REQUEST=ACTIVATE,                                     X
                NAME=(R5),                                              X
                TERMNAME=(R5),                                          X
                MSGDLVRY=FIFO,                                          X
                MSGECB=ZR_ECB(,R11),                                    X
-               MCSCSA=ZR_CSA(,R11),                                    X
-               MCSCSAA=ZR_ALET(,R11),                                  X
+               MCSCSA=(R4),                                            X
+               MCSCSAA=(R3),                                           X
                CONSID=(R6),                                            X
                QLIMIT=QLIMVAL,                                         X
                RTNCODE=ZR_RC(,R11),                                    X
