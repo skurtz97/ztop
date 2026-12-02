@@ -7,6 +7,8 @@
  * the model, the messages and the tables.
  */
 #include <ctype.h>
+#include <errno.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -103,6 +105,7 @@ struct zarena {
     unsigned creq_consid;
     alignas(8) char mdb[ZMCS_MDB_MAX];
     int mdb_len;
+    alignas(8) unsigned char cmd_buf[2 + 128];
 };
 
 static struct zarena *arena_get(void) {
@@ -462,7 +465,21 @@ typedef struct app {
     bool log_on;
     char log_err[160];
     tui_viewport log_vp;
+    /* Row line-command and confirmation prompts (SDSF-style actions). */
+    bool linecmd;
+    bool confirming;
+    int confirm_kind;
+    int confirm_pid;
+    int confirm_sig;
+    char confirm_target[16];
+    char confirm_msg[96];
 } app;
+
+enum {
+    CFM_NONE = 0,
+    CFM_KILL,
+    CFM_CANCEL_AS,
+};
 
 enum { SS_SP, SS_KEY, SS_BLOCKS, SS_USED, SS_FREE, SS_LARGEST, SS_COUNT };
 enum { JS_ASID, JS_JOB, JS_ADDR, JS_COUNT };
@@ -499,6 +516,7 @@ static void order_storage(app *a);
 static void log_start(app *a);
 static void log_poll(app *a);
 static void log_stop(app *a);
+static void log_cmd(app *a, const char *text);
 
 /* The console is named after the caller, so two people (or two sessions)
  * do not collide on one name and the RACF profile can be that user's
@@ -906,6 +924,9 @@ enum {
         (1u << SEC_PVT),
     MB_SORTABLE = MB_STORAGE | (1u << SEC_JOBS),
     MB_FOLD = 1u << SEC_PVT,
+    MB_PS = 1u << SEC_PS,
+    MB_LOG = 1u << SEC_LOG,
+    MB_ROWACT = (1u << SEC_PS) | (1u << SEC_JOBS),
     MB_ALL = (1u << SEC_COUNT) - 1,
 };
 
@@ -928,6 +949,10 @@ static const tui_binding keymap[] = {
     {"s S", "sort, reverse", "moving", MB_SORTABLE, true},
     {"/", "filter", "moving", MB_SORTABLE, false},
     {"t", "fold TCBs", "moving", MB_FOLD, false},
+    /* actions */
+    {"x", "line cmd", "actions", MB_ROWACT, true},
+    {"K", "kill pid", "actions", MB_PS, true},
+    {"/", "MVS cmd", "actions", MB_LOG, true},
     /* the screen */
     {"q", "quit", "the screen", MB_ALL, true},
     {"p", "pause", "the screen", MB_ALL, false},
@@ -1425,6 +1450,9 @@ enum {
     ACT_PAUSE = -6,
     ACT_HELP = -7,
     ACT_QUIT = -8,
+    ACT_CMD = -9,
+    ACT_KILL = -10,
+    ACT_CANCEL = -11,
 };
 
 typedef struct command {
@@ -1452,6 +1480,9 @@ static const command commands[] = {
     {"refresh", nullptr, "", "collect now", ACT_REFRESH},
     {"fold", nullptr, "", "fold the private area by TCB", ACT_FOLD},
     {"pause", nullptr, "", "pause or resume", ACT_PAUSE},
+    {"cmd", "/", "<mvs-cmd>", "issue MVS console command (MGCRE)", ACT_CMD},
+    {"kill", nullptr, "[sig]", "signal selected process in PS", ACT_KILL},
+    {"cancel", nullptr, "", "cancel selected job via console", ACT_CANCEL},
     {"help", nullptr, "", "keys and sections", ACT_HELP},
     {"quit", "q", "", "leave ztop", ACT_QUIT},
 };
@@ -1618,19 +1649,152 @@ static void filter_command(app *a, const char *arg) {
         (void)snprintf(a->note, sizeof a->note, "filter %s", arg);
 }
 
+static const char *sig_name(int sig) {
+    switch (sig) {
+    case SIGTERM:
+        return "SIGTERM";
+    case SIGKILL:
+        return "SIGKILL";
+    case SIGHUP:
+        return "SIGHUP";
+    case SIGINT:
+        return "SIGINT";
+    case SIGQUIT:
+        return "SIGQUIT";
+    case SIGUSR1:
+        return "SIGUSR1";
+    case SIGUSR2:
+        return "SIGUSR2";
+    default:
+        return "SIG";
+    }
+}
+
+static bool parse_sig(const char *arg, int *out) {
+    char *end;
+    long v;
+
+    if (arg[0] == '\0' || strcmp(arg, "term") == 0 || strcmp(arg, "sigterm") == 0) {
+        *out = SIGTERM;
+        return true;
+    }
+    if (strcmp(arg, "kill") == 0 || strcmp(arg, "sigkill") == 0) {
+        *out = SIGKILL;
+        return true;
+    }
+    if (strcmp(arg, "hup") == 0 || strcmp(arg, "sighup") == 0) {
+        *out = SIGHUP;
+        return true;
+    }
+    if (strcmp(arg, "int") == 0 || strcmp(arg, "sigint") == 0) {
+        *out = SIGINT;
+        return true;
+    }
+    if (strcmp(arg, "quit") == 0 || strcmp(arg, "sigquit") == 0) {
+        *out = SIGQUIT;
+        return true;
+    }
+    if (strcmp(arg, "usr1") == 0 || strcmp(arg, "sigusr1") == 0) {
+        *out = SIGUSR1;
+        return true;
+    }
+    if (strcmp(arg, "usr2") == 0 || strcmp(arg, "sigusr2") == 0) {
+        *out = SIGUSR2;
+        return true;
+    }
+    v = strtol(arg, &end, 10);
+    if (*end == '\0' && v > 0 && v < 64) {
+        *out = (int)v;
+        return true;
+    }
+    return false;
+}
+
+static void ps_ask_kill(app *a, int sig) {
+    const uss_proc *p;
+
+    if (a->sec != SEC_PS || !a->have_ps || a->ps.nproc == 0 ||
+        a->pst.vp.sel < 0 || a->pst.vp.sel >= a->ps.nproc) {
+        (void)snprintf(a->note, sizeof a->note, "kill: select a process in PS");
+        return;
+    }
+    p = &a->ps.proc[a->pst.vp.sel];
+    a->confirming = true;
+    a->confirm_kind = CFM_KILL;
+    a->confirm_pid = p->pid;
+    a->confirm_sig = sig;
+    (void)snprintf(a->confirm_msg, sizeof a->confirm_msg,
+                   "kill pid %d (%s, %s)? [y/N]", p->pid, p->cmd,
+                   sig_name(sig));
+}
+
+static void job_ask_cancel(app *a) {
+    const zjob *j;
+
+    if (a->sec != SEC_JOBS || !a->have_sys || a->job_rows == 0 ||
+        a->jobs.vp.sel < 0 || a->jobs.vp.sel >= a->job_rows) {
+        (void)snprintf(a->note, sizeof a->note, "cancel: select a job in JOBS");
+        return;
+    }
+    if (!a->log_on) {
+        (void)snprintf(a->note, sizeof a->note,
+                       "cancel: console not open (start with -c)");
+        return;
+    }
+    j = &a->sys.job[a->job_order[a->jobs.vp.sel]];
+    a->confirming = true;
+    a->confirm_kind = CFM_CANCEL_AS;
+    (void)snprintf(a->confirm_target, sizeof a->confirm_target, "%s", j->name);
+    (void)snprintf(a->confirm_msg, sizeof a->confirm_msg,
+                   "issue MVS 'C %s' (ASID %u)? [y/N]", j->name,
+                   (unsigned)j->asid);
+}
+
+static void confirm_exec(app *a) {
+    a->confirming = false;
+    if (a->confirm_kind == CFM_KILL) {
+        if (kill((pid_t)a->confirm_pid, a->confirm_sig) == 0) {
+            (void)snprintf(a->note, sizeof a->note, "sent %s (%d) to pid %d",
+                           sig_name(a->confirm_sig), a->confirm_sig,
+                           a->confirm_pid);
+            a->have_ps = uss_ps_read(&a->ps);
+        } else {
+            (void)snprintf(a->note, sizeof a->note, "kill %d: %s",
+                           a->confirm_pid, strerror(errno));
+        }
+    } else if (a->confirm_kind == CFM_CANCEL_AS) {
+        char mvs[32];
+
+        (void)snprintf(mvs, sizeof mvs, "C %s", a->confirm_target);
+        log_cmd(a, mvs);
+    }
+    a->confirm_kind = CFM_NONE;
+}
+
 static void run_command(app *a, const char *cmd) {
-    char c[64];
+    char raw[160];
+    char c[160];
     char word[16];
-    char *arg;
+    char *arg, *raw_arg;
     const command *hit;
     size_t n, alen;
 
-    (void)snprintf(c, sizeof c, "%s", cmd);
+    (void)snprintf(raw, sizeof raw, "%s", cmd);
+    raw_arg = raw;
+    while (*raw_arg == ' ')
+        raw_arg++;
+    /* SDSF-style :/ <MVS command> shortcut. */
+    if (*raw_arg == '/') {
+        raw_arg++;
+        while (*raw_arg == ' ')
+            raw_arg++;
+        log_cmd(a, raw_arg);
+        return;
+    }
+    (void)snprintf(c, sizeof c, "%s", raw_arg);
     for (char *q = c; *q != '\0'; q++)
         *q = (char)tolower((unsigned char)*q);
     arg = c;
-    while (*arg == ' ')
-        arg++;
     n = strcspn(arg, " ");
     if (n == 0 || n >= sizeof word) {
         (void)snprintf(a->note, sizeof a->note, "no such command");
@@ -1639,11 +1803,17 @@ static void run_command(app *a, const char *cmd) {
     (void)memcpy(word, arg, n);
     word[n] = '\0';
     arg += n;
-    while (*arg == ' ')
+    raw_arg += n;
+    while (*arg == ' ') {
         arg++;
+        raw_arg++;
+    }
     alen = strlen(arg);
     while (alen > 0 && arg[alen - 1] == ' ')
         arg[--alen] = '\0';
+    alen = strlen(raw_arg);
+    while (alen > 0 && raw_arg[alen - 1] == ' ')
+        raw_arg[--alen] = '\0';
 
     hit = command_of(word);
     if (hit == nullptr) {
@@ -1674,6 +1844,23 @@ static void run_command(app *a, const char *cmd) {
         break;
     case ACT_PAUSE:
         a->paused = !a->paused;
+        break;
+    case ACT_CMD:
+        log_cmd(a, raw_arg);
+        break;
+    case ACT_KILL: {
+        int sig = SIGTERM;
+
+        if (!parse_sig(arg, &sig)) {
+            (void)snprintf(a->note, sizeof a->note,
+                           "kill: unknown signal '%s'", arg);
+            break;
+        }
+        ps_ask_kill(a, sig);
+        break;
+    }
+    case ACT_CANCEL:
+        job_ask_cancel(a);
         break;
     case ACT_HELP:
         a->help = true;
@@ -1913,6 +2100,61 @@ static void log_poll(app *a) {
         log_mdb(a);
     }
 }
+
+/* Issue an MVS operator command via MGCRE (SA23-1374 ch. 11) associated
+ * with our active EMCS console ID so command responses route to LOG. */
+static void log_cmd(app *a, const char *text) {
+    struct zarena *z;
+    size_t len;
+    char echo[LOG_COLS];
+    int n;
+
+    if (!a->log_on) {
+        (void)snprintf(a->note, sizeof a->note,
+                       "cmd: console not open (start with -c)");
+        return;
+    }
+    while (*text == ' ')
+        text++;
+    len = strlen(text);
+    while (len > 0 && text[len - 1] == ' ')
+        len--;
+    if (len == 0) {
+        (void)snprintf(a->note, sizeof a->note, "cmd: empty command");
+        return;
+    }
+    if (len > 126) {
+        (void)snprintf(a->note, sizeof a->note, "cmd: max 126 chars");
+        return;
+    }
+    z = arena_get();
+    if (z == nullptr) {
+        (void)snprintf(a->note, sizeof a->note, "cmd: no storage below 2 GB");
+        return;
+    }
+    z->cmd_buf[0] = (unsigned char)((len >> 8) & 0xFFu);
+    z->cmd_buf[1] = (unsigned char)(len & 0xFFu);
+    for (size_t i = 0; i < len; i++)
+        z->cmd_buf[2 + i] = (unsigned char)toupper((unsigned char)text[i]);
+    z->cmd_buf[2 + len] = '\0';
+    z->creq.op = ZMCS_CMD;
+    z->creq.buf = zmcs_addr(z->cmd_buf);
+    z->creq.consid = zmcs_addr(&z->creq_consid);
+    z->creq.rc = 0;
+    z->creq.rsn = 0;
+    (void)zmcs(&z->creq);
+    if (z->creq.rc == 12) {
+        (void)snprintf(a->note, sizeof a->note,
+                       "cmd: needs APF (extattr +a on a SETUID fs)");
+        return;
+    }
+    n = snprintf(echo, sizeof echo, ">        %s", (const char *)&z->cmd_buf[2]);
+    if (n > 0)
+        log_put(a, echo, n > (int)sizeof echo - 1 ? (int)sizeof echo - 1 : n);
+    (void)snprintf(a->note, sizeof a->note, "cmd sent: %s (rc %d)",
+                   (const char *)&z->cmd_buf[2], z->creq.rc);
+    log_poll(a);
+}
 #else
 static void log_stop(app *a) {
     a->log_on = false;
@@ -1924,6 +2166,11 @@ static void log_start(app *a) {
 
 static void log_poll(app *a) {
     (void)a;
+}
+
+static void log_cmd(app *a, const char *text) {
+    (void)text;
+    (void)snprintf(a->note, sizeof a->note, "cmd: z/OS only");
 }
 #endif
 
@@ -2285,7 +2532,17 @@ static void view(void *model, tui *t) {
     if (a->help)
         draw_help(t);
     status_right(a, right_text, sizeof right_text);
-    if (a->commanding) {
+    if (a->confirming) {
+        tui_fill(t, 0, t->h - 2, t->w, 1, ' ', TUI_BAR);
+        tui_printf(t, 1, t->h - 2, t->w - 2, TUI_WARN, "%s", a->confirm_msg);
+    } else if (a->linecmd) {
+        const char *hint = a->sec == SEC_PS
+                               ? "line cmd (PS): k=SIGTERM  K=SIGKILL  ESC=cancel"
+                               : "line cmd (JOBS): c=cancel via console  ESC=cancel";
+
+        tui_fill(t, 0, t->h - 2, t->w, 1, ' ', TUI_BAR);
+        tui_printf(t, 1, t->h - 2, t->w - 2, TUI_ACCENT, "%s", hint);
+    } else if (a->commanding) {
         draw_cmd_hint(t, a);
     } else if (a->filtering) {
         tui_put(t, 0, t->h - 2, "/", 1, TUI_KEYCAP);
@@ -2461,6 +2718,30 @@ static bool update(tui_app *ui, const tui_msg *m) {
         return false;
     a->note[0] = '\0'; /* the last command's answer lasts one key */
 
+    if (a->confirming) {
+        if (m->key == 'y' || m->key == 'Y')
+            confirm_exec(a);
+        else {
+            a->confirming = false;
+            a->confirm_kind = CFM_NONE;
+            (void)snprintf(a->note, sizeof a->note, "cancelled");
+        }
+        return true;
+    }
+    if (a->linecmd) {
+        a->linecmd = false;
+        if (a->sec == SEC_PS) {
+            if (m->key == 'k')
+                ps_ask_kill(a, SIGTERM);
+            else if (m->key == 'K')
+                ps_ask_kill(a, SIGKILL);
+        } else if (a->sec == SEC_JOBS) {
+            if (m->key == 'c' || m->key == 'C')
+                job_ask_cancel(a);
+        }
+        return true;
+    }
+
     if (a->filtering || a->commanding) {
         tui_input *in = a->filtering ? &a->fin : &a->cin;
 
@@ -2492,6 +2773,15 @@ static bool update(tui_app *ui, const tui_msg *m) {
     }
 
     if (m->key == '/' || m->key == ':') {
+        if (m->key == '/' && a->sec == SEC_LOG) {
+            a->commanding = true;
+            a->cin = (tui_input){};
+            a->cin.buf[0] = '/';
+            a->cin.len = 1;
+            a->cin.pos = 1;
+            a->cin.focus = true;
+            return true;
+        }
         tui_input *in = m->key == '/' ? &a->fin : &a->cin;
 
         if (m->key == '/')
@@ -2500,6 +2790,14 @@ static bool update(tui_app *ui, const tui_msg *m) {
             a->commanding = true;
         *in = (tui_input){};
         in->focus = true;
+        return true;
+    }
+    if (m->key == 'x' && (a->sec == SEC_PS || a->sec == SEC_JOBS)) {
+        a->linecmd = true;
+        return true;
+    }
+    if (m->key == 'K' && a->sec == SEC_PS) {
+        ps_ask_kill(a, SIGTERM);
         return true;
     }
 

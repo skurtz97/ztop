@@ -34,6 +34,7 @@ enum zmcs_op {
     ZMCS_ACTIVATE = 0,   /**< open the console, fills consid */
     ZMCS_GETMSG = 1,     /**< one message into buf, length in len */
     ZMCS_DEACTIVATE = 2, /**< close the console */
+    ZMCS_CMD = 3,        /**< issue MVS command via MGCRE (buf: 2B len + text) */
 };
 
 /**
