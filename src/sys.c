@@ -32,6 +32,16 @@ static uint16_t rd16(uintptr_t a) {
     return v;
 }
 
+/** @brief A 31-bit pointer, as the control blocks store it.
+ *
+ * A 31-bit-address pointer read as a word can have bit 0 set (the CVT is
+ * at 0x00FCxxxx and often shows as 0x80FCxxxx).  In a 31-bit program the
+ * hardware ignores that bit; a 64-bit pointer with it set does not exist,
+ * so every address taken from a data area goes through here. */
+static uintptr_t ptr31(uint32_t v) {
+    return (uintptr_t)(v & 0x7FFFFFFFu);
+}
+
 /** @brief Read one byte from an absolute address. */
 static unsigned char rd8(uintptr_t a) {
     return *(const unsigned char *)a;
@@ -103,8 +113,8 @@ bool zsys_read(zsys *z) {
     unsigned int i;
 
     memset(z, 0, sizeof *z);
-    cvt = rd32(0x10);
-    asvt = rd32(cvt + 0x22C);
+    cvt = ptr31(rd32(0x10));
+    asvt = ptr31(rd32(cvt + 0x22C));
     if (cvt == 0 || asvt == 0)
         return false;
 
@@ -118,23 +128,23 @@ bool zsys_read(zsys *z) {
         entry = rd32(asvt + 0x210 + (uintptr_t)i * 4);
         if (entry & 0x80000000u)
             continue; /* ASID is free */
-        j->ascb = entry;
-        j->asid = rd16((uintptr_t)entry + 0x24);
+        j->ascb = (uint32_t)ptr31(entry);
+        j->asid = rd16(ptr31(entry) + 0x24);
         /* ASCBJBNI (X'AC') is the job name of an initiated program, i.e. a
          * batch job; ASCBJBNS (X'B0') is the name a start, mount or logon
          * gave.  A batch job has only the former, so preferring BNS would
          * leave every batch address space nameless.  IEAD100, ASCB. */
-        namep = rd32((uintptr_t)entry + 0xAC);
+        namep = rd32(ptr31(entry) + 0xAC);
         if (namep == 0)
-            namep = rd32((uintptr_t)entry + 0xB0);
+            namep = rd32(ptr31(entry) + 0xB0);
         if (namep == 0)
             continue;
-        ebcdic(j->name, sizeof j->name, (const void *)(uintptr_t)namep, 8);
+        ebcdic(j->name, sizeof j->name, (const void *)ptr31(namep), 8);
         if (j->name[0] != '\0')
             z->njobs++;
     }
     z->cvt = (uint32_t)cvt;
-    z->smca = rd32(cvt + 0xC4);
+    z->smca = (uint32_t)ptr31(rd32(cvt + 0xC4));
     z->real_k = rd32(cvt + 0x358);
     if (z->smca != 0)
         z->ipl_ok = zipl_decode(rd32((uintptr_t)z->smca + 340),
@@ -148,13 +158,13 @@ bool zsys_read(zsys *z) {
 
 bool zpage_read(zpage *p) {
 #ifdef __MVS__
-    uintptr_t cvt = rd32(0x10);
+    uintptr_t cvt = ptr31(rd32(0x10));
     uintptr_t asmvt;
 
     memset(p, 0, sizeof *p);
     if (cvt == 0)
         return false;
-    asmvt = rd32(cvt + 0x2C0);
+    asmvt = ptr31(rd32(cvt + 0x2C0));
     if (asmvt == 0)
         return false;
     p->asmvt = (uint32_t)asmvt;

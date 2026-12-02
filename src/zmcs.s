@@ -4,16 +4,33 @@
 * key) and MCSOPMSG also wants access-register mode.
 *
 * The caller fills a zmcs_req (src/zmcs.h) and calls zmcs() with it.
-* The offsets below are that block, -m32, asserted by the C side.
+* The offsets below are that block, without autolinkage's alignment:
+* every address in it is a 31-bit address in a 4-byte field, and the C
+* side refuses an object above 2 GB rather than truncating it.
 *
 * Module rule: MODESET and MCSOPER build their control blocks here and
-* store into them at run time, so this has to be a 31-bit module of its
-* own, reached through a thunk.  An assembler CSECT linked into an
-* XPLINK program object is read-only and that store is a 0C4.
+* store into them at run time, so this CSECT must not be written to by
+* anything else; an assembler CSECT linked into an XPLINK program
+* object is read-only and a store into the text is a 0C4.
 *
+* The program is 64-bit, so the entry is AMODE 64 and the body runs in
+* AMODE 31: MCSOPER and MCSOPMSG are not 64-bit AMODE services, and the
+* copy out of the console's data space uses the access-register form of
+* MVC, which needs 31-bit L-type addressing for our own space.  SAM31
+* and SAM64 switch, and the return address lives in the request block,
+* because the caller's save area has 4-byte slots: a 64-bit callee
+* cannot leave its caller's registers there (see src/zvslist.S, where
+* the same rule is measured).
+*
+* The caller's R12 is taken before BALR, which would otherwise leave
+* the stub's own base in it: measured on CBT, 2026-12-01 in the VSMLIST
+* stub, whose C caller got the stub address back for its arena pointer.
+*
+         SYSSTATE AMODE64=NO,ARCHLVL=2,OSREL=ZOSV1R6
 zmcs     CSECT
-zmcs     AMODE 31
+zmcs     AMODE 64
 zmcs     RMODE 24
+*
 *
 * Request block offsets (src/zmcs.h).
 ZR_OP    EQU   0                   int op
@@ -26,25 +43,38 @@ ZR_RSN   EQU   24                  int rsn
 ZR_ECB   EQU   28                  unsigned char ecb[4], MSGECB
 ZR_ALET  EQU   32                  unsigned alet, out, MCSCSAA
 ZR_SAVE  EQU   40                  save area, 18 fullwords
-ZR_CSA   EQU   184                 void *csa, out, MCSCSA
+ZR_RET   EQU   184                 unsigned long long ret, R14, 64 bits
+ZR_REGS  EQU   192                 unsigned long long regs[12], R2..R13
+ZR_CSA   EQU   288                 unsigned csa, out, MCSCSA
+ZR_PL    EQU   296                 256-byte MF=(E) macro parm list
 *
 * Operations (enum zmcs_op).
 ZOP_ACT  EQU   0
 ZOP_GET  EQU   1
 ZOP_DEA  EQU   2
 *
-         STM   R14,R12,12(R13)
-         BALR  R12,R0
-         USING *,R12
-         LAE   R12,R0(R0,R12)      AR12 = 0: our own storage
-         L     R2,0(R1)            R1 -> list, word 0 = the request
-         LTR   R2,R2
-         BZ    BADREQ
-         LAE   R11,R0(R0,R2)       AR11 = 0 too
-         LA    R10,ZR_SAVE(,R11)   save area, inside the request
-         ST    R13,4(,R10)         the caller's, for a dump
-         ST    R10,8(,R13)
+         LGR   R0,R12              all 64 bits of caller's R12
+         BALR  R12,R0              the base, and only now: BALR puts
+         USING *,R12                its own address in R12
+         LG    R15,0(R1)           R15 = request block (64-bit addr)
+         LTGR  R15,R15
+         JZ    NOREG               a null request block
+         SRLG  R1,R15,31           bits 0..32 must be zero (< 2 GB)
+         LTGR  R1,R1
+         JNZ   ABOVE
+         STMG  R14,R14,ZR_RET(R15) the caller's return address
+         STMG  R2,R13,ZR_REGS(R15) its R2..R13, 8 bytes each
+         STG   R0,ZR_REGS+80(R15)  R12's slot: caller's 64-bit R12
+         LGR   R2,R15              R2 = block (< 2 GB)
+         LA    R10,ZR_SAVE(,R2)    72-byte 31-bit save area in block
+         SLR   R0,R0
+         ST    R0,4(,R10)          terminate 31-bit back-chain
+         ST    R0,8(,R10)          terminate 31-bit fwd-chain
          LR    R13,R10
+         SAM31                     AMODE 31 from the next instruction
+BODY     DS    0H
+         LAE   R12,R0(R0,R12)      AR12 = 0: our own storage
+         LAE   R11,R0(R0,R2)       AR11 = 0 too
          L     R3,ZR_OP(,R11)
          CHI   R3,ZOP_ACT
          BE    DOACT
@@ -66,20 +96,19 @@ DOACT    DS    0H
          BNZ   NORIGHTS
          L     R5,ZR_NAME(,R11)   NAME and TERMNAME
          L     R6,ZR_CONS(,R11)   CONSID, out
-         L     R4,ZR_CSA(,R11)    MCSCSA, out
-         L     R3,ZR_ALET(,R11)   MCSCSAA, out
-         LHI   R9,ZMCS_QLIMIT
+         LA    R10,ZR_PL(,R11)    reentrant MF=(E) plist below 2 GB
          MCSOPER REQUEST=ACTIVATE,                                     X
                NAME=(R5),                                              X
                TERMNAME=(R5),                                          X
                MSGDLVRY=FIFO,                                          X
                MSGECB=ZR_ECB(,R11),                                    X
-               MCSCSA=(R4),                                            X
-               MCSCSAA=(R3),                                           X
+               MCSCSA=ZR_CSA(,R11),                                    X
+               MCSCSAA=ZR_ALET(,R11),                                  X
                CONSID=(R6),                                            X
-               QLIMIT=(R9),                                            X
+               QLIMIT=QLIMVAL,                                         X
                RTNCODE=ZR_RC(,R11),                                    X
-               RSNCODE=ZR_RSN(,R11)
+               RSNCODE=ZR_RSN(,R11),                                   X
+               MF=(E,(R10),COMPLETE)
          MODESET MODE=PROB
          B     BACKRC
 *
@@ -96,10 +125,12 @@ DOGET    DS    0H
          SAC   512                 AR mode for MCSOPMSG
          SYSSTATE ASCENV=AR
          L     R6,ZR_CONS(,R11)
+         LAE   R10,ZR_PL(,R11)     AR10 = 0, plist below 2 GB
          MCSOPMSG REQUEST=GETMSG,                                      X
                CONSID=(R6),                                            X
                RTNCODE=ZR_RC(,R11),                                    X
-               RSNCODE=ZR_RSN(,R11)
+               RSNCODE=ZR_RSN(,R11),                                   X
+               MF=(E,(R10),COMPLETE)
          CHI   R15,0
          BE    DOCOPY
          CHI   R15,ZMCS_RC_QUEUED
@@ -107,12 +138,14 @@ DOGET    DS    0H
 DOCOPY   DS    0H
          LAE   R8,0(R0,R1)         R8 = MDB, AR8 = the MDB's ALET
          LH    R4,0(,R8)          MDBLEN, the first halfword
-         L     R5,ZR_LEN(,R11)    capacity the caller offered
+         L     R7,ZR_LEN(,R11)    R7 -> caller's int mdb_len
+         LAE   R7,0(R0,R7)        AR7 = 0: our own space
+         L     R5,0(,R7)          capacity the caller offered
          CR    R4,R5
          BNH   COPYOK
          LR    R4,R5              clip
 COPYOK   DS    0H
-         ST    R4,ZR_LEN(,R11)    length copied
+         ST    R4,0(,R7)          length copied into *len
          L     R3,ZR_BUF(,R11)
          LAE   R3,0(R0,R3)        AR3 = 0: our own space
          LTR   R4,R4
@@ -135,10 +168,12 @@ DODEACT  DS    0H
          LTR   R15,R15
          BNZ   NORIGHTS
          L     R6,ZR_CONS(,R11)
+         LA    R10,ZR_PL(,R11)    reentrant MF=(E) plist below 2 GB
          MCSOPER REQUEST=DEACTIVATE,                                   X
                CONSID=(R6),                                            X
                RTNCODE=ZR_RC(,R11),                                    X
-               RSNCODE=ZR_RSN(,R11)
+               RSNCODE=ZR_RSN(,R11),                                   X
+               MF=(E,(R10),COMPLETE)
          MODESET MODE=PROB
          B     BACKRC
 *
@@ -153,16 +188,27 @@ NORIGHTS DS    0H
 BADREQ   DS    0H
          LA    R3,4
          B     BACK
+NOREG    DS    0H
+ABOVE    DS    0H
+         LGR   R12,R0             restore caller's 64-bit R12
+         LGHI  R15,4              null or >= 2 GB block
+         BR    R14
 BACKRC   DS    0H
          L     R3,ZR_RC(,R11)
 BACK     DS    0H
-         LR    R2,R11
-         L     R13,4(,R13)
-         LM    R14,R12,12(R13)
+         LR    R15,R3             the return code, where OS wants it
+         SAM64                     AMODE 64 from the next instruction
+         LLGTR R13,R13            the service may leave junk up there
+         LGR   R2,R13             R13 is still the save area: the block
+         AGHI  R2,-ZR_SAVE          is ZR_SAVE bytes below it
+         LG    R12,ZR_REGS+80(R2) R12: the caller's, not BALR's
+         LG    R14,ZR_RET(R2)     where to return, 64 bits
+         LG    R13,ZR_REGS+88(R2) its R13
+         LMG   R2,R11,ZR_REGS(R2)  the rest; R2 is the base until here
          BR    R14
 *
-* Constants.
-ZMCS_QLIMIT    EQU 2000            messages the console may queue
+* Constants (read-only).
+QLIMVAL  DC    F'2000'             messages the console may queue
 ZMCS_RC_QUEUED EQU 4               message returned, queueing suspended
 *
 * Registers, by name, so a number is never read as a register.

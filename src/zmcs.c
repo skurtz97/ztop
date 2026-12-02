@@ -14,8 +14,8 @@
 int zmcs(zmcs_req *req) {
     req->rc = 8;
     req->rsn = 0;
-    if (req->len != nullptr)
-        *req->len = 0;
+    if (req->len != 0)
+        *(int *)(uintptr_t)req->len = 0;
     return 0;
 }
 

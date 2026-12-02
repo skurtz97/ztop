@@ -140,7 +140,9 @@ static bool cpr_size(int in, int outfd, int *w, int *h) {
     wr(outfd, ESCS "[6n", sizeof ESCS "[6n" - 1);
     for (int rounds = 0; rounds < 30 && !got; rounds++) {
         fd_set f;
-        struct timeval tv = {0, 10000};
+        /* Designated initializers: z/OS keeps a pad between tv_sec and
+     * tv_usec, so positional order is not the field order. */
+    struct timeval tv = {.tv_sec = 0, .tv_usec = 10000};
 
         FD_ZERO(&f);
         FD_SET(in, &f);
