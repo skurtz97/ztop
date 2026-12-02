@@ -36,14 +36,13 @@ static bool console_opt;
  * claim. */
 #ifdef __MVS__
 static_assert(offsetof(zmcs_req, save) == 40, "zmcs_req.save");
-static_assert(offsetof(zmcs_req, csa) == 184, "zmcs_req.csa");
+static_assert(offsetof(zmcs_req, ret) == 184, "zmcs_req.ret");
+static_assert(offsetof(zmcs_req, regs) == 192, "zmcs_req.regs");
+static_assert(offsetof(zmcs_req, csa) == 288, "zmcs_req.csa");
+static_assert(offsetof(zmcs_req, plist) == 296, "zmcs_req.plist");
 static_assert(offsetof(zmcs_req, alet) == 32, "zmcs_req.alet");
 static_assert(offsetof(zmcs_req, ecb) == 28, "zmcs_req.ecb");
 static_assert(offsetof(zmcs_req, rsn) == 24, "zmcs_req.rsn");
-/* The end of the last field, not sizeof: save[] forces 8-byte alignment,
- * so sizeof is 192 on -m32 and the padding is not part of the interface. */
-static_assert(offsetof(zmcs_req, csa) + 4 == 188,
-              "zmcs_req.csa: runs into the next object");
 #endif
 
 #ifdef __MVS__
@@ -52,25 +51,75 @@ static_assert(offsetof(zmcs_req, csa) + 4 == 188,
 extern int zvslist(void *) __asm__("ZVSLIST");
 #pragma linkage(zvslist, OS)
 
-/* The 31-bit request block.  R13 is saved by the stub, so the save area
- * has to live in storage the C compiler gives us, not in the read-only
- * CSECT. */
+
+/* The 31-bit request block.  VSMLIST cannot be issued in AMODE 64 (MVS
+ * Authorized Assembler Services Reference, table 3), so the stub runs in
+ * AMODE 31 and addresses this block with L-type instructions: it, its
+ * save area and the work area have to be below 2 GB, which in a 64-bit
+ * program means __malloc31 and nothing else.  R13 is saved by the stub,
+ * so the save area lives in that block too, not in the read-only CSECT.
+ *
+ * The save area is first, so that R13 is the block itself: the service
+ * puts R2-R12 back with 32-bit loads, which leaves their high halves as
+ * the service's own leftovers, and the block address it was handed in one
+ * of those registers cannot be used again afterwards.  R13 it must keep.
+ *
+ * The address fields are 4-byte unsigned, not pointers: a 31-bit address
+ * is what the stub can use, and the layout then holds in both builds. */
 typedef struct zreq {
-    int area;
-    unsigned len;
-    void *wk;
-    int rc;
-    void *self;
-    alignas(8) unsigned long long save[18];
-    int space;
+    alignas(8) unsigned long long save[18]; /* 0: the macro's save area */
+    int area;                               /* 144 */
+    unsigned len;                           /* 148 */
+    unsigned wk;                            /* 152: 31-bit work area */
+    int rc;                                 /* 156 */
+    int space;                              /* 160 */
+    alignas(8) unsigned long long ret;      /* 168: the caller's R14 */
+    alignas(8) unsigned long long regs[12]; /* 176: the caller's R2..R13 */
 } zreq;
-static_assert(alignof(zreq) == 8, "zreq: save[] is 144 bytes");
-static_assert(offsetof(zreq, self) == 16, "zreq.self");
-static_assert(offsetof(zreq, save) == 24, "zreq.save");
-static_assert(offsetof(zreq, space) == 168, "zreq.space");
+static_assert(alignof(zreq) == 8, "zreq: the stub needs doublewords");
+static_assert(offsetof(zreq, save) == 0, "zreq.save");
+static_assert(offsetof(zreq, area) == 144, "zreq.area");
+static_assert(offsetof(zreq, wk) == 152, "zreq.wk");
+static_assert(offsetof(zreq, space) == 160, "zreq.space");
+static_assert(offsetof(zreq, ret) == 168, "zreq.ret");
+static_assert(offsetof(zreq, regs) == 176, "zreq.regs");
+/* 2 through 13 are what the OS linkage convention hands back to the
+ * caller, and the standard save area is 4-byte slots: a 64-bit callee
+ * cannot keep its non-volatile registers in it, so the stub keeps them
+ * here, 8 bytes each. */
+static_assert(offsetof(zreq, regs) + 12 * 8 == sizeof(zreq), "zreq.regs");
 
 static constexpr unsigned WORK_SIZE = 1024 * 1024;
-static unsigned char work[WORK_SIZE] __attribute__((aligned(8)));
+
+/* One block below the bar for the request and its work area, allocated
+ * on the first storage read and never freed: the heap count in
+ * tests/leakcheck.sh stays flat because this happens once, before any
+ * refresh.  Nothing else in ztop needs 31-bit storage. */
+struct zarena {
+    zreq req;
+    alignas(8) unsigned char work[WORK_SIZE];
+    alignas(8) zmcs_req creq;
+    char creq_name[8];
+    unsigned creq_consid;
+    alignas(8) char mdb[ZMCS_MDB_MAX];
+    int mdb_len;
+};
+
+static struct zarena *arena_get(void) {
+    static struct zarena *p;
+
+    if (p == nullptr) {
+        void *q = __malloc31(sizeof *p);
+
+        /* A 31-bit address that came back above 2 GB is not one the stub
+         * can use, and casting it would be the very bug this is for. */
+        if (q != nullptr && ((uintptr_t)q >> 31) == 0) {
+            p = q;
+            memset(p, 0, sizeof *p);
+        }
+    }
+    return p;
+}
 #endif
 
 static const char *const area_name[] = {"csa", "sqa", "lsqa", "pvt"};
@@ -118,41 +167,53 @@ static bool fetch_one(vsm_info *v, int area, int space, bool dump) {
     int calls = 0;
     const unsigned char *data;
     unsigned int len;
+    struct zarena *z = arena_get();
+    zreq *req;
 
+    if (z == nullptr) {
+        (void)snprintf(v->err, sizeof v->err,
+                       "no storage below 2 GB for the VSMLIST work area");
+        return false;
+    }
+    req = &z->req;
     vsm_reset(v, (unsigned int)area, (unsigned int)space);
-    memset(work, 0, 4); /* the return code must start at 0 */
+    memset(z->work, 0, 4); /* the return code must start at 0 */
     for (;;) {
-        zreq req = {0};
         bool ok;
+
+        *req = (zreq){};
 
         if (++calls > 64) {
             (void)snprintf(v->err, sizeof v->err,
                            "VSMLIST did not finish after 64 calls");
             return false;
         }
-        req.area = area;
-        req.space = space;
-        req.len = WORK_SIZE;
-        req.wk = work;
-        req.rc = -1;
-        (void)zvslist(&req);
-        if (req.rc != 0 && req.rc != 4) {
+        req->area = area;
+        req->space = space;
+        req->len = WORK_SIZE;
+        req->wk = (unsigned)(uintptr_t)z->work;
+        req->rc = -1;
+        if (dump)
+            (void)printf("arena %p work %p len %u\n", (void *)z,
+                         (void *)z->work, (unsigned int)sizeof *z);
+        (void)zvslist(req);
+        if (req->rc != 0 && req->rc != 4) {
             (void)snprintf(v->err, sizeof v->err, "VSMLIST returned %d",
-                           req.rc);
+                           req->rc);
             return false;
         }
-        if (!vsm_work_data(work, WORK_SIZE, &data, &len)) {
+        if (!vsm_work_data(z->work, WORK_SIZE, &data, &len)) {
             (void)snprintf(v->err, sizeof v->err,
                            "VSMLIST work area has an unusable data pointer");
             return false;
         }
-        if (dump)
-            dump_work(v, work, data, len, req.rc);
+        if (dump && data != nullptr)
+            dump_work(v, z->work, data, len, req->rc);
         ok = space == VSM_UNALLOC ? vsm_parse_unalloc(v, data, len)
                                   : vsm_parse_alloc(v, data, len);
         if (!ok)
             return false;
-        if (req.rc == 0)
+        if (req->rc == 0)
             return true;
         /* rc 4: the service wants the same request and work area again. */
     }
@@ -392,13 +453,9 @@ typedef struct app {
     bool have_fs;
     tui_table pst;
     tui_table fst;
-    /* The console log: one request block, one ring of lines, both in the
-     * model, because a refresh must not allocate. */
-    zmcs_req creq;
-    char creq_name[8];
-    unsigned creq_consid;
-    char mdb[ZMCS_MDB_MAX];
-    int mdb_len;
+    /* The console log: one ring of lines in the model; the AMODE 31
+     * request block, console id, and MDB buffer live below 2 GB in
+     * struct zarena (see arena_get). */
     char log[LOG_LINES][LOG_COLS];
     int nlog;
     int log_next;
@@ -1411,8 +1468,8 @@ static const command *command_of(const char *word) {
 
 /* The names that start with p: how many, the first, and the longest prefix
  * they share.  Tab inserts the prefix; the hint row lists the matches. */
-static const command *command_prefix(const char *p, size_t plen,
-                                     size_t *common, int *count) {
+static const command *command_prefix(const char *p, size_t plen, size_t *common,
+                                     int *count) {
     const command *first = nullptr;
     size_t lcp = 0;
 
@@ -1482,15 +1539,14 @@ static void draw_cmd_hint(tui *t, const app *a) {
 
         (void)snprintf(line, sizeof line, "%s %s", first->name, first->arg);
         tui_printf(t, 1, t->h - 2, t->w - 2, TUI_ACCENT, "%s", line);
-        tui_printf(t, 2 + (int)strlen(line), t->h - 2, t->w - 2, TUI_META,
-                   "%s", first->help);
+        tui_printf(t, 2 + (int)strlen(line), t->h - 2, t->w - 2, TUI_META, "%s",
+                   first->help);
         return;
     }
     if (count == 0) {
-        tui_printf(t, 1, t->h - 2, t->w - 2,
-                   typed[0] == '\0' ? TUI_META : TUI_BAD,
-                   typed[0] == '\0' ? "Tab completes, Enter runs"
-                                    : "no such command");
+        tui_printf(
+            t, 1, t->h - 2, t->w - 2, typed[0] == '\0' ? TUI_META : TUI_BAD,
+            typed[0] == '\0' ? "Tab completes, Enter runs" : "no such command");
         return;
     }
     for (int i = 0; i < COMMAND_COUNT; i++) {
@@ -1752,13 +1808,17 @@ static const char *log_at(const app *a, int i) {
 
 /* The object walk lives in src/mdb.c: it parses bytes from another
  * address space and has a test of its own. */
+#ifdef __MVS__
 static void log_mdb(app *a) {
+    struct zarena *z = arena_get();
     char job[16];
     char text[MDB_TEXT_MAX];
     char line[LOG_COLS];
     int n;
 
-    if (!mdb_line(a->mdb, a->mdb_len, job, sizeof job, text, sizeof text))
+    if (z == nullptr)
+        return;
+    if (!mdb_line(z->mdb, z->mdb_len, job, sizeof job, text, sizeof text))
         return;
     n = snprintf(line, sizeof line, "%-8s %s", job, text);
     if (n < 0)
@@ -1771,50 +1831,51 @@ static void log_mdb(app *a) {
 /* Take the console down.  Called on quit, and safe to call when it was
  * never up. */
 static void log_stop(app *a) {
+    struct zarena *z;
+
     if (!a->log_on)
         return;
-    a->creq.op = ZMCS_DEACTIVATE;
-    a->creq.consid = &a->creq_consid;
-    (void)zmcs(&a->creq);
+    z = arena_get();
+    if (z != nullptr) {
+        z->creq.op = ZMCS_DEACTIVATE;
+        z->creq.consid = zmcs_addr(&z->creq_consid);
+        (void)zmcs(&z->creq);
+    }
     a->log_on = false;
 }
 
 /* Open the console.  A refusal is not fatal: the other views do not need
- * it, so the reason is kept and shown on the tab. */
-/* The console stub keeps the MCSOPER control blocks in its own CSECT,
- * which is read-only in this link: it has to be built as a 31-bit module
- * and thunked to (src/zmcs.s says why).  Until that module exists, -c
- * reports it instead of taking a 0C4 on the first privileged call. */
-static bool console_built(void) {
-    return false;
-}
-
+ * it, so the reason is kept and shown on the tab.  All AMODE 31 request
+ * data (creq, plist, name, consid, mdb) lives below 2 GB in zarena. */
 static void log_start(app *a) {
+    struct zarena *z;
+
     if (!console_opt) {
         (void)snprintf(a->log_err, sizeof a->log_err,
                        "console off: ztop -c after make auth");
         return;
     }
-    if (!console_built()) {
+    z = arena_get();
+    if (z == nullptr) {
         (void)snprintf(a->log_err, sizeof a->log_err,
-                       "console: the stub is not a 31-bit module yet");
+                       "console: no storage below 2 GB");
         return;
     }
-    a->creq = (zmcs_req){};
-    console_name(a->creq_name);
-    a->creq.op = ZMCS_ACTIVATE;
-    a->creq.name = a->creq_name;
-    a->creq.consid = &a->creq_consid;
-    (void)zmcs(&a->creq);
-    if (a->creq.rc > 4) {
-        if (a->creq.rc == 12)
+    z->creq = (zmcs_req){};
+    console_name(z->creq_name);
+    z->creq.op = ZMCS_ACTIVATE;
+    z->creq.name = zmcs_addr(z->creq_name);
+    z->creq.consid = zmcs_addr(&z->creq_consid);
+    (void)zmcs(&z->creq);
+    if (z->creq.rc > 4) {
+        if (z->creq.rc == 12)
             (void)snprintf(a->log_err, sizeof a->log_err,
                            "console needs APF authorization: MODESET rc %d",
-                           a->creq.rc);
+                           z->creq.rc);
         else
             (void)snprintf(a->log_err, sizeof a->log_err,
-                           "MCSOPER activate: rc %d rsn %d", a->creq.rc,
-                           a->creq.rsn);
+                           "MCSOPER activate: rc %d rsn %d", z->creq.rc,
+                           z->creq.rsn);
         return;
     }
     a->log_on = true;
@@ -1825,30 +1886,47 @@ static void log_start(app *a) {
  * and one call per tick is the steady state, which costs a single
  * MCSOPMSG. */
 static void log_poll(app *a) {
+    struct zarena *z;
     int i;
 
     if (!a->log_on)
         return;
+    z = arena_get();
+    if (z == nullptr)
+        return;
     /* QLIMIT bounds the queue at the console end; this bounds the work per
      * refresh, so a burst cannot stall a redraw. */
-    a->creq.consid = &a->creq_consid;
-    a->creq.buf = a->mdb;
-    a->creq.len = &a->mdb_len;
+    z->creq.consid = zmcs_addr(&z->creq_consid);
+    z->creq.buf = zmcs_addr(z->mdb);
+    z->creq.len = zmcs_addr(&z->mdb_len);
     for (i = 0; i < 200; i++) {
-        a->mdb_len = (int)sizeof a->mdb;
-        a->creq.op = ZMCS_GETMSG;
-        (void)zmcs(&a->creq);
-        if (a->creq.rc == 8) /* nothing queued */
+        z->mdb_len = (int)sizeof z->mdb;
+        z->creq.op = ZMCS_GETMSG;
+        (void)zmcs(&z->creq);
+        if (z->creq.rc == 8) /* nothing queued */
             return;
-        if (a->creq.rc != 0 && a->creq.rc != 4) {
+        if (z->creq.rc != 0 && z->creq.rc != 4) {
             (void)snprintf(a->log_err, sizeof a->log_err,
-                           "MCSOPMSG: rc %d rsn %d", a->creq.rc, a->creq.rsn);
+                           "MCSOPMSG: rc %d rsn %d", z->creq.rc, z->creq.rsn);
             log_stop(a);
             return;
         }
         log_mdb(a);
     }
 }
+#else
+static void log_stop(app *a) {
+    a->log_on = false;
+}
+
+static void log_start(app *a) {
+    (void)snprintf(a->log_err, sizeof a->log_err, "console: z/OS only");
+}
+
+static void log_poll(app *a) {
+    (void)a;
+}
+#endif
 
 static void draw_log(tui *t, app *a, tui_rect r) {
     if (!a->log_on) {
@@ -2710,6 +2788,13 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+
+#ifdef __MVS__
+    /* Every mode takes the same 1 MB below the bar, before it does
+     * anything: VSMLIST cannot address above 2 GB (see arena_get), and a
+     * heap that differs by mode would make the leak report unreadable. */
+    (void)arena_get();
+#endif
 
     /* A bare `ztop` on a terminal is the full-screen view; anything that
      * selects a report, or a pipe, keeps the one-shot output. */

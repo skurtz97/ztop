@@ -268,7 +268,12 @@ a tick message and a return value saying "redraw" are enough here, and a
 storage report and compares the heaps against each other rather than
 against their own free counts: LE's own storage is never freed, so the
 sensitive comparison is that mode A ends with the same heap as mode B.
-All modes currently end at 12 gets, 0 frees and 17776 bytes in use.
+All modes currently end at 19 gets, 0 frees and 1053944 bytes in use:
+one 1 MB `__malloc31` arena, taken in `main` before any mode runs and
+never freed, plus LE's own 12 gets.  The arena is what VSMLIST can
+address (see the 64-bit note below); it is taken for every mode, not
+only the ones that call the service, so the comparison stays "mode A
+equals mode B" rather than "mode A is allowed a bigger heap".
 
 The buffer keeps one screen of cells and one of what is already on the
 glass, and writes only the runs that differ, with one style change per

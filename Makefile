@@ -27,7 +27,7 @@
 CC       = ibm-clang
 CSTD     = -std=c23
 WARN     = -Wall -Wextra -Wshadow -Wpedantic
-CFLAGS   = $(CSTD) $(WARN) -O2 -m32 -D_XOPEN_SOURCE=500 \
+CFLAGS   = $(CSTD) $(WARN) -O3 -m64 -D_XOPEN_SOURCE=500 \
            -D_POSIX_C_SOURCE=200112L
 CPPFLAGS = -Itui
 # AC(1) selects XPLINK.  Quoted: the z/OS shell reads `(` in an
@@ -47,6 +47,10 @@ SRC = src/ztop.c src/vsm.c src/sys.c src/uss.c src/mdb.c src/zmcs.c tui/tui.c
 OBJ = src/zvslist.o src/zmcs.o
 HDR = src/vsm.h src/sys.h src/uss.h src/mdb.h tui/tui.h
 
+# Install destination (z/OS): sbin because the console (-c) needs APF.
+PREFIX   = /usr/local
+SBINDIR  = $(PREFIX)/sbin
+
 # What Linux can compile: no z/OS services, no terminal.
 TESTCC    = cc
 TESTFLAGS = -std=c23 -g -O1 -Wall -Wextra -Wshadow -Wpedantic \
@@ -58,19 +62,20 @@ TESTFLAGS = -std=c23 -g -O1 -Wall -Wextra -Wshadow -Wpedantic \
 # allocated and never freed.  HEAPCHK(ON) additionally walks the heap at
 # every call, so a double free or an overlay abends instead of hiding.
 
-# The working tree arrives tagged ISO8859-1 from .gitattributes, so this is
-# only for a tree that predates that file or a file written by hand.  The
-# tag matters because make, sh, awk and the compiler read these files
-# through the EBCDIC converter and see ASCII, not EBCDIC.
-tag:
-	@-chtag -t -c ISO8859-1 Makefile README.md DESIGN.md tests/*.sh tests/*.py
-	@-chtag -t -c ISO8859-1 src/*.c src/*.h src/*.S src/*.s tui/*.c tui/*.h
-	@-chtag -t -c ISO8859-1 tui/Makefile tui/test_tui.c tui/demo.c
-
 all:
 	@uname -s | grep OS/390 > /dev/null || \
 	    { echo "ztop builds only on z/OS; this tree is a backup copy"; exit 1; }
 	$(MAKE) ztop
+
+# The working tree arrives tagged ISO8859-1 from .gitattributes, so this is
+# only for a tree that predates that file or a file written by hand.  The
+# tag matters because make, sh, awk and the compiler read these files
+# through the EBCDIC converter and see ASCII, not EBCDIC.  Not the default
+# goal: `make` builds the program, `make tag` tags.
+tag:
+	@-chtag -t -c ISO8859-1 Makefile README.md DESIGN.md tests/*.sh tests/*.py
+	@-chtag -t -c ISO8859-1 src/*.c src/*.h src/*.S src/*.s tui/*.c tui/*.h
+	@-chtag -t -c ISO8859-1 tui/Makefile tui/test_tui.c tui/demo.c
 
 ztop: $(SRC) $(OBJ) $(HDR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $@ $(SRC) $(OBJ)
@@ -118,12 +123,18 @@ tidy:
 leakcheck: ztop
 	@sh tests/leakcheck.sh ./ztop
 
-# The console needs APF: extattr marks this file, and the library it sits
-# in still has to be in the APF list.  Then the user needs READ on
-# MVS.MCSOPER.ZTOP, and ztop is started with -c.
-auth:
+# The console needs APF: extattr marks this file (+a APF, +p program
+# controlled), and the user needs READ on MVS.MCSOPER.<consname>.
+# ztop is started with -c.
+auth: ztop
 	extattr +ap ./ztop
 	ls -E ./ztop
 
+install: ztop
+	mkdir -p $(DESTDIR)$(SBINDIR)
+	cp ztop $(DESTDIR)$(SBINDIR)/ztop
+	extattr +ap $(DESTDIR)$(SBINDIR)/ztop
+	ls -E $(DESTDIR)$(SBINDIR)/ztop
+
 clean:
-	rm -f ztop $(OBJ) tests/test_vsm tests/test_sys tui/test_tui tui/demo
+	rm -f ztop $(OBJ) tests/test_vsm tests/test_sys tests/test_mdb tui/test_tui tui/demo
