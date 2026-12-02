@@ -7,6 +7,8 @@
 # ztop - what z/OS has where, for a systems programmer over ssh.
 #
 #   make            build ./ztop (z/OS)
+#   make auth       set APF and program-control attributes on ./ztop (z/OS)
+#   make install    install ztop to $(DESTDIR)$(SBINDIR) with auth bits (z/OS)
 #   make check      run it against storage, system and jobs
 #   make test       parser and library under clang on Linux (sanitizers)
 #   make tidy       clang-tidy over what Linux can compile
@@ -30,7 +32,8 @@ WARN     = -Wall -Wextra -Wshadow -Wpedantic
 CFLAGS   = $(CSTD) $(WARN) -O3 -m64 -D_XOPEN_SOURCE=500 \
            -D_POSIX_C_SOURCE=200112L
 CPPFLAGS = -Itui
-# AC(1) selects XPLINK.  Quoted: the z/OS shell reads `(` in an
+# AC(1) sets the APF authorization code in the program object (needed
+# for extattr +a to grant APF).  Quoted: the z/OS shell reads `(` in an
 # unquoted word as a syntax error.
 LDFLAGS  = -Wl,'-bAC(1)'
 
@@ -45,7 +48,7 @@ ASFLAGS  = -fno-integrated-as -Xpreprocessor -P
 # the sanitizer run.
 SRC = src/ztop.c src/vsm.c src/sys.c src/uss.c src/mdb.c src/zmcs.c tui/tui.c
 OBJ = src/zvslist.o src/zmcs.o
-HDR = src/vsm.h src/sys.h src/uss.h src/mdb.h tui/tui.h
+HDR = src/vsm.h src/sys.h src/uss.h src/mdb.h src/zmcs.h tui/tui.h
 
 # Install destination (z/OS): sbin because the console (-c) needs APF.
 PREFIX   = /usr/local
@@ -132,7 +135,9 @@ auth: ztop
 
 install: ztop
 	mkdir -p $(DESTDIR)$(SBINDIR)
+	rm -f $(DESTDIR)$(SBINDIR)/ztop
 	cp ztop $(DESTDIR)$(SBINDIR)/ztop
+	chmod 755 $(DESTDIR)$(SBINDIR)/ztop
 	extattr +ap $(DESTDIR)$(SBINDIR)/ztop
 	ls -E $(DESTDIR)$(SBINDIR)/ztop
 

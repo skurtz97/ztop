@@ -1870,8 +1870,7 @@ static void log_start(app *a) {
     if (z->creq.rc > 4) {
         if (z->creq.rc == 12)
             (void)snprintf(a->log_err, sizeof a->log_err,
-                           "console needs APF authorization: MODESET rc %d",
-                           z->creq.rc);
+                           "console needs APF (extattr +a on a SETUID fs)");
         else
             (void)snprintf(a->log_err, sizeof a->log_err,
                            "MCSOPER activate: rc %d rsn %d", z->creq.rc,
