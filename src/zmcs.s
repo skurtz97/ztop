@@ -144,10 +144,11 @@ DOGET    DS    0H
          MODESET MODE=SUP
          LTR   R15,R15
          BNZ   NORIGHTS
+         LAM   R0,R15,ZEROARS      zero all ARs before entering AR mode
          SAC   512                 AR mode for MCSOPMSG
          SYSSTATE ASCENV=AR
          L     R6,ZR_CONS(,R11)
-         LAE   R10,ZR_PL(,R11)     AR10 = 0, plist below 2 GB
+         LA    R10,ZR_PL(,R11)     AR10 = 0, plist below 2 GB
          MCSOPMSG REQUEST=GETMSG,                                      X
                CONSID=(R6),                                            X
                RTNCODE=ZR_RC(,R11),                                    X
@@ -159,17 +160,15 @@ DOGET    DS    0H
          BNE   GETEND
 DOCOPY   DS    0H
          LAE   R8,0(R0,R1)         R8 = MDB, AR8 = the MDB's ALET
-         LH    R4,0(,R8)          MDBLEN, the first halfword
-         L     R7,ZR_LEN(,R11)    R7 -> caller's int mdb_len
-         LAE   R7,0(R0,R7)        AR7 = 0: our own space
+         LLGH  R4,0(,R8)          MDBLEN, unsigned 16-bit length
+         L     R7,ZR_LEN(,R11)    R7 -> caller's int mdb_len (AR7 = 0)
          L     R5,0(,R7)          capacity the caller offered
          CR    R4,R5
          BNH   COPYOK
          LR    R4,R5              clip
 COPYOK   DS    0H
          ST    R4,0(,R7)          length copied into *len
-         L     R3,ZR_BUF(,R11)
-         LAE   R3,0(R0,R3)        AR3 = 0: our own space
+         L     R3,ZR_BUF(,R11)    R3 -> caller's mdb buffer (AR3 = 0)
          LTR   R4,R4
          BZ    GETEND
 CLOOP    DS    0H
@@ -274,10 +273,11 @@ OPERP    DS    0F
          DC    X'80'               +54 MCSOMSFG: MCSOSALL (*ALL)
          DC    X'00'               +55 reserved
          DC    A(0)                +56 MCSOMSPT
-         DC    X'15'               +60 MCSOMISC: AUTN|HDCN|INTN
-         DC    X'44'               +61 MCSOFLAG: MCSOVRDN|MCSOBYPN
+         DC    X'19'               +60 MCSOMISC: AUTN|HDCY|INTN
+         DC    X'84'               +61 MCSOFLAG: MCSOVRDY|MCSOBYPN
          DC    X'40'               +62 MCSOMSC2: MCSOUNKN
          DC    XL5'00'             +63 reserved (total 68 = X'44')
+ZEROARS  DC    16F'0'              zero access registers for LAM
 MGCREL   MGCRE MF=L
 MGCRELEN EQU   *-MGCREL
 QLIMVAL  DC    F'2000'             messages the console may queue

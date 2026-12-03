@@ -2187,23 +2187,25 @@ static const char *log_at(const app *a, int i) {
 /* The object walk lives in src/mdb.c: it parses bytes from another
  * address space and has a test of its own. */
 #ifdef __MVS__
-static void log_mdb(app *a) {
-    struct zarena *z = arena_get();
-    char job[16];
-    char text[MDB_TEXT_MAX];
+static void log_mdb_cb(const char *job, const char *text, void *ctx) {
+    app *a = ctx;
     char line[LOG_COLS];
     int n;
 
-    if (z == nullptr)
-        return;
-    if (!mdb_line(z->mdb, z->mdb_len, job, sizeof job, text, sizeof text))
-        return;
     n = snprintf(line, sizeof line, "%-8s %s", job, text);
     if (n < 0)
         return;
     if (n > (int)sizeof line - 1)
         n = (int)sizeof line - 1;
     log_put(a, line, n);
+}
+
+static void log_mdb(app *a) {
+    struct zarena *z = arena_get();
+
+    if (z == nullptr)
+        return;
+    (void)mdb_walk(z->mdb, z->mdb_len, log_mdb_cb, a);
 }
 
 /* Take the console down.  Called on quit, and safe to call when it was
@@ -2344,7 +2346,23 @@ static void log_cmd(app *a, const char *text) {
         log_put(a, echo, n > (int)sizeof echo - 1 ? (int)sizeof echo - 1 : n);
     (void)snprintf(a->note, sizeof a->note, "cmd sent: %s (rc %d)",
                    (const char *)&z->cmd_buf[2], z->creq.rc);
-    log_poll(a);
+    /* MGCRE executes asynchronously: wait briefly (up to ~500 ms) so
+     * immediate command responses (e.g. D T, D JOBS,ALL) appear without
+     * waiting for the next 10 s tick. */
+    int before = a->nlog;
+    int before_next = a->log_next;
+    for (int tries = 0; tries < 10; tries++) {
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
+
+        (void)select(0, nullptr, nullptr, nullptr, &tv);
+        log_poll(a);
+        if (a->nlog != before || a->log_next != before_next) {
+            tv.tv_usec = 50000;
+            (void)select(0, nullptr, nullptr, nullptr, &tv);
+            log_poll(a);
+            break;
+        }
+    }
 }
 #else
 static void log_stop(app *a) {
