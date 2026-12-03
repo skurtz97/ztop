@@ -14,7 +14,7 @@ zssi     RMODE 24
 * Request block offsets (src/zssi.h).
 ZS_OP    EQU   0                   int op
 ZS_PTR   EQU   4                   unsigned ptr (SSOB / S99RB / work)
-ZS_ACT   EQU   8                   int act (ZSSI_HOLD/RELEASE/PURGE/CAN)
+ZS_ACT   EQU   8                   int act (HOLD/RELEASE/PURGE/CAN)
 ZS_JID   EQU   12                  char jobid[8]
 ZS_RC    EQU   20                  int rc (R15)
 ZS_SSRC  EQU   24                  int ssob_rc (SSOBRETN)
@@ -89,7 +89,7 @@ DODYN    DS    0H
          ST    R15,ZS_RC(,R11)
          B     DONE
 *
-* ZOP_MOD: Directed SSI 85 (IAZSSJM) to JES2 for one jobid, synchronous,
+* ZOP_MOD: Directed SSI 85 (IAZSSJM) to JES2 for one jobid, sync,
 * followed by SSJMRSTG to release JES2 storage.
 *
 DOMOD    DS    0H
@@ -154,6 +154,7 @@ BADARG   DS    0H
          BR    R14
 DONE     DS    0H
          SAM64
+         LGFR  R15,R15             sign-extend 32-bit rc to 64 bits
          LLGTR R13,R13
          LGR   R2,R13
          AGHI  R2,-ZS_SAVE
@@ -166,7 +167,9 @@ DONE     DS    0H
 HIBITS   DC    X'80000000'
          LTORG
 *
-* System DSECTs for ZOP_MOD.
+* System DSECTs for IEFSSREQ and ZOP_MOD.
+         CVT   DSECT=YES
+         IEFJESCT
          IEFSSOBH
          IEFJSSIB
          IAZSSJM DSECT=YES
