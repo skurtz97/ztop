@@ -377,6 +377,37 @@ static unsigned tu_add(unsigned char *base, size_t *off, uint16_t key,
     return addr;
 }
 
+/* Build a DALBRTKN (0x006E, #=7, IAZBTOKP, 293 bytes, iead200_v3r2 p.96)
+ * text unit for JES2 Spool Data Set Browse (hasc300_v3r2 ch. 2). */
+static unsigned tu_add_brtkn(unsigned char *base, size_t *off) {
+    unsigned char *p = base + *off;
+    unsigned addr = zssi_addr(p);
+    unsigned char *b = p + 4; /* IAZBTOKP starts after KEY(2)+NUM(2) */
+
+    put16(p + 0, 0x006Eu); /* DALBRTKN */
+    put16(p + 2, 7u);      /* S99TUNUM = 7 subparameters */
+    (void)memset(b, 0, 293);
+    put16(b + 0, 4u);                        /* BTOKPL1 */
+    (void)memcpy(b + 2, "BTOK", 4);          /* BTOKID */
+    put16(b + 6, 2u);                        /* BTOKPL2 */
+    b[8] = 0;                                /* BTOKTYPE = BTOKBRWS (0) */
+    b[9] = 3;                                /* BTOKVERS = BTOKVRNM (3) */
+    put16(b + 10, 4u);                       /* BTOKPL3 */
+    /* b+12..15 BTOKIOTP = 0: locate by DALDSNAM */
+    put16(b + 16, 4u);                       /* BTOKPL4 */
+    /* b+18..21 BTOKJKEY = 0: locate by DALDSNAM */
+    put16(b + 22, 2u);                       /* BTOKPL5 */
+    put16(b + 24, 0xFFFFu);                  /* BTOKASID = X'FFFF' (active) */
+    put16(b + 26, 8u);                       /* BTOKPL6 */
+    (void)memset(b + 28, ' ', 8);            /* BTOKRCID = blanks */
+    put16(b + 36, 255u);                     /* BTOKPL7 */
+    /* b+38 BTOKLSDL = 0, b+39..292 BTOKLSDA = 0 */
+    *off += 4u + 293u;
+    if ((*off & 1u) != 0)
+        (*off)++;
+    return addr;
+}
+
 bool jes_read_spool(jes_work *w, const char *dsname, jes_spool *out) {
     unsigned char *rb;
     unsigned char *tplist;
@@ -407,8 +438,8 @@ bool jes_read_spool(jes_work *w, const char *dsname, jes_spool *out) {
     tu[0] = tu_add(w->buf, &off, 0x0002 /* DALDSNAM */, dsname,
                    (uint16_t)dsnlen);
     tu[1] = tu_add(w->buf, &off, 0x0004 /* DALSTATS */, &shr, 1);
-    tu[2] = tu_add(w->buf, &off, 0x005F /* DALSSNM  */, "JES2", 4);
-    tu[3] = tu_add(w->buf, &off, 0x0060 /* DALSSPRM */, "ACTIVE=YES", 10);
+    tu[2] = tu_add(w->buf, &off, 0x0075 /* DALUASSR */, "JES2", 4);
+    tu[3] = tu_add_brtkn(w->buf, &off);
     rtdd_off = off;
     tu[4] = tu_add(w->buf, &off, 0x0055 /* DALRTDDN */, rtdd, 8);
     for (int i = 0; i < 5; i++)

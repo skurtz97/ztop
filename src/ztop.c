@@ -800,9 +800,32 @@ static const tui_col pvt_fold_cols[] = {
 
 static const tui_col job_cols[] = {
     {"ASID", 6, true},
-    {"JOB", 9, false},
+    {"NAME", 9, false},
+    {"KIND", 5, false},
+    {"JOBID", 9, false},
     {"ASCB", 10, false},
 };
+
+/* Match an active address space name against JES2 SSI 80 jobs to distinguish
+ * JES2 jobs (JOB/STC/TSU with a JOBID) from system address spaces (AS). */
+static const jes_job *find_jes_job(const app *a, const char *name) {
+    const jes_job *best = nullptr;
+
+    if (!a->have_jjobs || name == nullptr || name[0] == '\0')
+        return nullptr;
+    for (int i = 0; i < a->jjobs.njob; i++) {
+        const jes_job *j = &a->jjobs.job[i];
+
+        if (strcmp(j->name, name) != 0)
+            continue;
+        if (best == nullptr || strncmp(j->phase, "EXEC", 4) == 0) {
+            best = j;
+            if (strncmp(j->phase, "EXEC", 4) == 0)
+                break;
+        }
+    }
+    return best;
+}
 
 static void pvt_cell(void *ctx, int row, int col, char *buf, size_t len) {
     const app *a = ctx;
@@ -885,6 +908,7 @@ static void job_cell(void *ctx, int row, int col, char *buf, size_t len) {
     const app *a = ctx;
     int i = row < a->job_rows ? a->job_order[row] : row;
     const zjob *j = &a->sys.job[i];
+    const jes_job *jj;
 
     switch (col) {
     case 0:
@@ -892,6 +916,16 @@ static void job_cell(void *ctx, int row, int col, char *buf, size_t len) {
         break;
     case 1:
         (void)snprintf(buf, len, "%s", j->name);
+        break;
+    case 2:
+        jj = find_jes_job(a, j->name);
+        (void)snprintf(buf, len, "%s",
+                       jj != nullptr && jj->type[0] != '\0' ? jj->type : "AS");
+        break;
+    case 3:
+        jj = find_jes_job(a, j->name);
+        (void)snprintf(buf, len, "%s",
+                       jj != nullptr && jj->jobid[0] != '\0' ? jj->jobid : "-");
         break;
     default:
         (void)snprintf(buf, len, "%08X", (unsigned int)j->ascb);
@@ -1004,7 +1038,7 @@ static const tui_binding keymap[] = {
     {"/", "filter", "moving", MB_SORTABLE, false},
     {"t", "fold TCBs", "moving", MB_FOLD, false},
     /* actions */
-    {"Enter/o", "spool DDs", "actions", 1u << SEC_JOBS, true},
+    {"?", "spool DDs", "actions", (1u << SEC_JOBS) | (1u << SEC_SPOOL), true},
     {"x", "line cmd", "actions", MB_ROWACT, true},
     {"K", "kill pid", "actions", MB_PS, true},
     {"/", "MVS cmd", "actions", MB_LOG, true},
@@ -1013,7 +1047,9 @@ static const tui_binding keymap[] = {
     {"p", "pause", "the screen", MB_ALL, false},
     {"r", "refresh now", "the screen", MB_ALL, false},
     {"+ -", "1..60 s", "the screen", MB_ALL, false},
-    {"?", "help", "the screen", MB_ALL, true},
+    {"H", "help", "the screen", (1u << SEC_JOBS) | (1u << SEC_SPOOL), true},
+    {"?", "help", "the screen",
+     MB_ALL & ~((1u << SEC_JOBS) | (1u << SEC_SPOOL)), true},
 };
 enum { KEYMAP_COUNT = (int)(sizeof keymap / sizeof keymap[0]) };
 
@@ -1302,16 +1338,20 @@ static void draw_rows(tui *t, app *a, tui_rect r) {
 
 static void draw_jobs(tui *t, app *a, tui_rect r) {
     char head[24];
-    tui_col cols[3];
+    tui_col cols[5];
+    int scol;
 
     if (a->have_sys) {
         int n = 0;
 
         for (int i = 0; i < a->sys.njobs; i++) {
-            char key[24];
+            const jes_job *jj = find_jes_job(a, a->sys.job[i].name);
+            char key[48];
 
-            (void)snprintf(key, sizeof key, "%u %s", a->sys.job[i].asid,
-                           a->sys.job[i].name);
+            (void)snprintf(key, sizeof key, "%u %s %s %s", a->sys.job[i].asid,
+                           a->sys.job[i].name,
+                           jj != nullptr ? jj->type : "AS",
+                           jj != nullptr ? jj->jobid : "");
             if (match(key, a->filter))
                 a->job_order[n++] = i;
         }
@@ -1323,8 +1363,10 @@ static void draw_jobs(tui *t, app *a, tui_rect r) {
         (void)memcpy(cols, job_cols, sizeof cols);
         (void)snprintf(head, sizeof head, "%s %s", job_sort_names[a->job_sort],
                        a->job_dir < 0 ? "^" : "v");
-        cols[a->job_sort].title = head;
+        scol = a->job_sort == JS_ADDR ? 4 : a->job_sort;
+        cols[scol].title = head;
         a->jobs.cols = cols;
+        a->jobs.ncols = 5;
     }
     if (!a->have_sys) {
         tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s", a->sys_err);
@@ -1473,7 +1515,7 @@ static void set_sec(app *a, int sec) {
         if (!a->log_on)
             log_start(a);
         log_poll(a);
-    } else if (sec == SEC_SPOOL) {
+    } else if (sec == SEC_JOBS || sec == SEC_SPOOL) {
         if (!a->have_jjobs)
             spool_refresh_jobs(a);
     }
@@ -1871,9 +1913,26 @@ static void spool_open_file(app *a) {
 /* Open the foreground SDSF-style spool DD modal for the selected job on
  * page 3 (JOBS).  Matches the address space's job name against JES2 SSI 80
  * jobs (preferring an active/executing job if several share the name). */
+static void spool_open_dds_modal(app *a) {
+    const jes_job *j;
+
+    if (!a->have_jjobs || a->jjobs.njob == 0 || a->sj_tbl.vp.sel < 0 ||
+        a->sj_tbl.vp.sel >= a->jjobs.njob) {
+        (void)snprintf(a->note, sizeof a->note, "spool: no job selected");
+        return;
+    }
+    j = &a->jjobs.job[a->sj_tbl.vp.sel];
+    (void)snprintf(a->spool_job, sizeof a->spool_job, "%s %s", j->name,
+                   j->jobid);
+    a->have_jdds = jes_list_dds(spool_work(), j->jobid, &a->jdds);
+    a->sdd_tbl.vp = (tui_viewport){};
+    a->spool_col = 0;
+    a->spool_modal = 1;
+}
+
 static void job_open_spool_modal(app *a) {
     const char *jname;
-    const jes_job *best = nullptr;
+    const jes_job *best;
 
     if (!a->have_sys || a->job_rows == 0 || a->jobs.vp.sel < 0 ||
         a->jobs.vp.sel >= a->job_rows) {
@@ -1888,20 +1947,10 @@ static void job_open_spool_modal(app *a) {
                                                : "spool: JES2 unavailable");
         return;
     }
-    for (int i = 0; i < a->jjobs.njob; i++) {
-        const jes_job *j = &a->jjobs.job[i];
-
-        if (strcmp(j->name, jname) != 0)
-            continue;
-        if (best == nullptr || strncmp(j->phase, "EXEC", 4) == 0) {
-            best = j;
-            if (strncmp(j->phase, "EXEC", 4) == 0)
-                break;
-        }
-    }
+    best = find_jes_job(a, jname);
     if (best == nullptr) {
-        (void)snprintf(a->note, sizeof a->note, "spool: no JES2 job for %s",
-                       jname);
+        (void)snprintf(a->note, sizeof a->note,
+                       "%s is an MVS address space (no JES2 spool)", jname);
         return;
     }
     (void)snprintf(a->spool_job, sizeof a->spool_job, "%s %s", best->name,
@@ -3218,8 +3267,9 @@ static bool update(tui_app *ui, const tui_msg *m) {
     int height;
 
     if (a->help) {
-        if (m->type == TUI_MSG_KEY && (m->key == '?' || m->key == TUI_KEY_ESC ||
-                                       m->key == 'q' || m->key == 0x03))
+        if (m->type == TUI_MSG_KEY &&
+            (m->key == '?' || m->key == 'H' || m->key == TUI_KEY_ESC ||
+             m->key == 'q' || m->key == 0x03))
             a->help = false;
         return true;
     }
@@ -3423,6 +3473,15 @@ static bool update(tui_app *ui, const tui_msg *m) {
         return false;
     }
     if (m->key == '?') {
+        if (a->sec == SEC_JOBS)
+            job_open_spool_modal(a);
+        else if (a->sec == SEC_SPOOL && a->spool_lvl == 0)
+            spool_open_dds_modal(a);
+        else
+            a->help = true;
+        return true;
+    }
+    if (m->key == 'H') {
         a->help = true;
         return true;
     }
@@ -3436,7 +3495,7 @@ static bool update(tui_app *ui, const tui_msg *m) {
     }
     if (m->key == 'r') {
         collect(a);
-        if (a->sec == SEC_SPOOL && a->spool_lvl == 0)
+        if (a->sec == SEC_JOBS || (a->sec == SEC_SPOOL && a->spool_lvl == 0))
             spool_refresh_jobs(a);
         return true;
     }
@@ -3583,7 +3642,7 @@ static void run_tui(int interval) {
     a.storage.cols = storage_cols;
     a.storage.ncols = 8;
     a.jobs.cols = job_cols;
-    a.jobs.ncols = 3;
+    a.jobs.ncols = 5;
     a.pst.cols = ps_cols;
     a.pst.ncols = 6;
     a.fst.cols = fs_cols;
