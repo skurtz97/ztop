@@ -15,6 +15,7 @@
 #include <sys/select.h>
 #include <time.h>
 #include <unistd.h>
+#include "tui.h"
 
 #ifdef __MVS__
 #define ESCS "\x27"    /* EBCDIC ESC; the tty converts it to 0x1b */
@@ -141,8 +142,8 @@ static bool cpr_size(int in, int outfd, int *w, int *h) {
     for (int rounds = 0; rounds < 30 && !got; rounds++) {
         fd_set f;
         /* Designated initializers: z/OS keeps a pad between tv_sec and
-     * tv_usec, so positional order is not the field order. */
-    struct timeval tv = {.tv_sec = 0, .tv_usec = 10000};
+         * tv_usec, so positional order is not the field order. */
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 10000};
 
         FD_ZERO(&f);
         FD_SET(in, &f);
@@ -1150,7 +1151,12 @@ bool tui_input_key(tui_input *in, int key) {
         in->buf[in->len] = '\0';
         return true;
     }
-    if (key == 8 || key == 127) {
+    /* ASCII BS (8) / DEL (127), and EBCDIC DEL (0x07) / BS (0x16) on z/OS. */
+    if (key == '\b' || key == 8 || key == 127
+#ifdef __MVS__
+        || key == 0x07 || key == 0x16
+#endif
+    ) {
         if (in->pos > 0) {
             memmove(in->buf + in->pos - 1, in->buf + in->pos,
                     (size_t)(in->len - in->pos));
