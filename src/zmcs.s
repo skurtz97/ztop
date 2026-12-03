@@ -241,6 +241,7 @@ BACKRC   DS    0H
 BACK     DS    0H
          LR    R15,R3             the return code, where OS wants it
          SAM64                     AMODE 64 from the next instruction
+         LGFR  R15,R15            sign-extend 32-bit rc to 64 bits
          LLGTR R13,R13            the service may leave junk up there
          LGR   R2,R13             R13 is still the save area: the block
          AGHI  R2,-ZR_SAVE          is ZR_SAVE bytes below it
