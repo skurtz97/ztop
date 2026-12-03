@@ -121,6 +121,7 @@ DOACT    DS    0H
          MCSOPER REQUEST=ACTIVATE,                                     X
                NAME=(R5),                                              X
                TERMNAME=(R5),                                          X
+               OPERPARM=OPERP,                                         X
                MSGDLVRY=FIFO,                                          X
                MSGECB=ZR_ECB(,R11),                                    X
                MCSCSA=(R4),                                            X
@@ -252,6 +253,31 @@ BACK     DS    0H
          BR    R14
 *
 * Constants (read-only).
+* OPERP: MCSOPPRM (IEZVG111, 68 bytes = X'44', iead300_v3r2 p.1227).
+* Requests ROUTCODE=ALL, MLEVEL=ALL, MSCOPE=*ALL so unsolicited console
+* messages arrive when no RACF OPERPARM segment is defined; MCSOVRDN
+* and MCSOBYPN preserve RACF OPERPARM and MVS.MCSOPER.* checks.
+OPERP    DS    0F
+         DC    H'1'                +0  MCSOSTOR: 1 MB data space
+         DC    X'4000'             +2  MCSOAUTH: MCSOAALL
+         DC    X'1000'             +4  MCSOMFRM: MCSOMFM
+         DC    X'0200'             +6  MCSOMLVL: MCSOMLAL (ALL)
+         DC    X'0000'             +8  MCSOMSGT: none
+         DC    X'80'               +10 MCSORCFL: MCSORCAL (ALL)
+         DC    XL16'00'            +11 MCSORTCD
+         DC    X'80'               +27 MCSOLOGC: MCSOLOGS
+         DC    X'00'               +28 MCSORSV3
+         DC    X'80'               +29 MCSODOM:  MCSODOMN
+         DC    CL8'        '       +30 MCSOKEY
+         DC    CL8'        '       +38 MCSOCSNM
+         DC    CL8'        '       +46 MCSOALGP
+         DC    X'80'               +54 MCSOMSFG: MCSOSALL (*ALL)
+         DC    X'00'               +55 reserved
+         DC    A(0)                +56 MCSOMSPT
+         DC    X'15'               +60 MCSOMISC: AUTN|HDCN|INTN
+         DC    X'44'               +61 MCSOFLAG: MCSOVRDN|MCSOBYPN
+         DC    X'40'               +62 MCSOMSC2: MCSOUNKN
+         DC    XL5'00'             +63 reserved (total 68 = X'44')
 MGCREL   MGCRE MF=L
 MGCRELEN EQU   *-MGCREL
 QLIMVAL  DC    F'2000'             messages the console may queue
