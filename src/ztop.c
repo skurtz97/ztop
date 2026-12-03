@@ -18,10 +18,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "sys.h"
+#include "jes.h"
 #include "mdb.h"
-#include "uss.h"
+#include "sys.h"
 #include "tui.h"
+#include "uss.h"
 #include "vsm.h"
 #include "zmcs.h"
 
@@ -106,6 +107,7 @@ struct zarena {
     alignas(8) char mdb[ZMCS_MDB_MAX];
     int mdb_len;
     alignas(8) unsigned char cmd_buf[2 + 128];
+    alignas(8) jes_work jesw;
 };
 
 static struct zarena *arena_get(void) {
@@ -393,17 +395,18 @@ enum {
     SEC_PS,
     SEC_FS,
     SEC_LOG,
+    SEC_SPOOL,
     SEC_STORAGE, /* the group row: the four areas as one openable folder */
     SEC_COUNT
 };
 static const char *const sec_names[SEC_COUNT] = {
     "CSA",    "SQA",       "LSQA",         "PVT",     "SYSTEM",  "JOBS",
-    "PAGING", "PROCESSES", "FILE SYSTEMS", "CONSOLE", "STORAGE",
+    "PAGING", "PROCESSES", "FILE SYSTEMS", "CONSOLE", "SPOOL",   "STORAGE",
 };
 /* The collector and the storage code predate the browser and switch on
  * tab and sub; the browser keeps those two derived from the section. */
-static const int sec_tab[SEC_COUNT] = {0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 0};
-static const int sec_sub[SEC_COUNT] = {0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0};
+static const int sec_tab[SEC_COUNT] = {0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 0};
+static const int sec_sub[SEC_COUNT] = {0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0};
 
 typedef struct app {
     vsm_info info[4];
@@ -473,12 +476,29 @@ typedef struct app {
     int confirm_sig;
     char confirm_target[16];
     char confirm_msg[96];
+    /* JES2 spool browser: 0 = jobs, 1 = job DDs, 2 = spool file lines. */
+    jes_job_list jjobs;
+    bool have_jjobs;
+    jes_dd_list jdds;
+    bool have_jdds;
+    char spool_job[24];
+    jes_spool jspool;
+    bool have_jspool;
+    char spool_dd[64];
+    int spool_lvl;
+    tui_table sj_tbl;
+    tui_table sdd_tbl;
+    tui_viewport sp_vp;
 } app;
 
 enum {
     CFM_NONE = 0,
     CFM_KILL,
     CFM_CANCEL_AS,
+    CFM_JOB_HOLD,
+    CFM_JOB_REL,
+    CFM_JOB_CAN,
+    CFM_JOB_PURGE,
 };
 
 enum { SS_SP, SS_KEY, SS_BLOCKS, SS_USED, SS_FREE, SS_LARGEST, SS_COUNT };
@@ -517,6 +537,9 @@ static void log_start(app *a);
 static void log_poll(app *a);
 static void log_stop(app *a);
 static void log_cmd(app *a, const char *text);
+static void spool_refresh_jobs(app *a);
+static void spool_open_dds(app *a);
+static void spool_open_file(app *a);
 
 /* The console is named after the caller, so two people (or two sessions)
  * do not collide on one name and the RACF profile can be that user's
@@ -611,6 +634,13 @@ static tui_viewport *vp_of(app *a) {
         return &a->fst.vp;
     if (a->sec == SEC_LOG)
         return &a->log_vp;
+    if (a->sec == SEC_SPOOL) {
+        if (a->spool_lvl == 1)
+            return &a->sdd_tbl.vp;
+        if (a->spool_lvl == 2)
+            return &a->sp_vp;
+        return &a->sj_tbl.vp;
+    }
     return &a->kv_vp;
 }
 
@@ -629,6 +659,13 @@ static int vrows(const app *a) {
         return a->fs.nfs;
     if (a->sec == SEC_LOG)
         return a->nlog;
+    if (a->sec == SEC_SPOOL) {
+        if (a->spool_lvl == 1)
+            return a->jdds.ndd;
+        if (a->spool_lvl == 2)
+            return a->jspool.nline;
+        return a->jjobs.njob;
+    }
     if (a->sec == SEC_STORAGE)
         return 4;
     return build_rows(a, tmp, 16);
@@ -926,7 +963,8 @@ enum {
     MB_FOLD = 1u << SEC_PVT,
     MB_PS = 1u << SEC_PS,
     MB_LOG = 1u << SEC_LOG,
-    MB_ROWACT = (1u << SEC_PS) | (1u << SEC_JOBS),
+    MB_SPOOL = 1u << SEC_SPOOL,
+    MB_ROWACT = (1u << SEC_PS) | (1u << SEC_JOBS) | (1u << SEC_SPOOL),
     MB_ALL = (1u << SEC_COUNT) - 1,
 };
 
@@ -1418,6 +1456,9 @@ static void set_sec(app *a, int sec) {
         if (!a->log_on)
             log_start(a);
         log_poll(a);
+    } else if (sec == SEC_SPOOL) {
+        if (!a->have_jjobs)
+            spool_refresh_jobs(a);
     }
 }
 
@@ -1453,6 +1494,9 @@ enum {
     ACT_CMD = -9,
     ACT_KILL = -10,
     ACT_CANCEL = -11,
+    ACT_HOLD = -12,
+    ACT_RELEASE = -13,
+    ACT_PURGE = -14,
 };
 
 typedef struct command {
@@ -1474,6 +1518,7 @@ static const command commands[] = {
     {"ps", nullptr, "", "processes", SEC_PS},
     {"fs", nullptr, "", "file systems", SEC_FS},
     {"log", "console", "", "the MCS console (-c)", SEC_LOG},
+    {"spool", "st", "", "JES2 spool jobs, DDs and output", SEC_SPOOL},
     {"sort", nullptr, "<column>", "sort this table", ACT_SORT},
     {"filter", nullptr, "<text>", "filter, empty clears", ACT_FILTER},
     {"interval", nullptr, "<seconds>", "refresh 1..60 s", ACT_INTERVAL},
@@ -1482,7 +1527,10 @@ static const command commands[] = {
     {"pause", nullptr, "", "pause or resume", ACT_PAUSE},
     {"cmd", "/", "<mvs-cmd>", "issue MVS console command (MGCRE)", ACT_CMD},
     {"kill", nullptr, "[sig]", "signal selected process in PS", ACT_KILL},
-    {"cancel", nullptr, "", "cancel selected job via console", ACT_CANCEL},
+    {"hold", nullptr, "", "hold selected JES2 job ($H)", ACT_HOLD},
+    {"release", nullptr, "", "release selected JES2 job ($A)", ACT_RELEASE},
+    {"cancel", nullptr, "", "cancel selected job", ACT_CANCEL},
+    {"purge", nullptr, "", "purge selected JES2 job ($P)", ACT_PURGE},
     {"help", nullptr, "", "keys and sections", ACT_HELP},
     {"quit", "q", "", "leave ztop", ACT_QUIT},
 };
@@ -1750,9 +1798,78 @@ static void job_ask_cancel(app *a) {
                    (unsigned)j->asid);
 }
 
+static jes_work *spool_work(void) {
+#ifdef __MVS__
+    struct zarena *z = arena_get();
+
+    return z != nullptr ? &z->jesw : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+static void spool_refresh_jobs(app *a) {
+    a->have_jjobs = jes_list_jobs(spool_work(), &a->jjobs);
+    if (a->sj_tbl.vp.sel >= a->jjobs.njob)
+        a->sj_tbl.vp.sel = a->jjobs.njob > 0 ? a->jjobs.njob - 1 : 0;
+}
+
+static void spool_open_dds(app *a) {
+    const jes_job *j;
+
+    if (!a->have_jjobs || a->jjobs.njob == 0 || a->sj_tbl.vp.sel < 0 ||
+        a->sj_tbl.vp.sel >= a->jjobs.njob) {
+        (void)snprintf(a->note, sizeof a->note, "spool: no job selected");
+        return;
+    }
+    j = &a->jjobs.job[a->sj_tbl.vp.sel];
+    (void)snprintf(a->spool_job, sizeof a->spool_job, "%s %s", j->name,
+                   j->jobid);
+    a->have_jdds = jes_list_dds(spool_work(), j->jobid, &a->jdds);
+    a->sdd_tbl.vp = (tui_viewport){};
+    a->spool_lvl = 1;
+}
+
+static void spool_open_file(app *a) {
+    const jes_dd *d;
+
+    if (!a->have_jdds || a->jdds.ndd == 0 || a->sdd_tbl.vp.sel < 0 ||
+        a->sdd_tbl.vp.sel >= a->jdds.ndd) {
+        (void)snprintf(a->note, sizeof a->note, "spool: no DD selected");
+        return;
+    }
+    d = &a->jdds.dd[a->sdd_tbl.vp.sel];
+    (void)snprintf(a->spool_dd, sizeof a->spool_dd, "%s %s", d->ddname,
+                   d->dsname);
+    a->have_jspool = jes_read_spool(spool_work(), d->dsname, &a->jspool);
+    a->sp_vp = (tui_viewport){};
+    a->spool_lvl = 2;
+}
+
+static void spool_ask_mod(app *a, int kind, const char *verb) {
+    const jes_job *j;
+
+    if (a->sec != SEC_SPOOL || a->spool_lvl != 0 || !a->have_jjobs ||
+        a->jjobs.njob == 0 || a->sj_tbl.vp.sel < 0 ||
+        a->sj_tbl.vp.sel >= a->jjobs.njob) {
+        (void)snprintf(a->note, sizeof a->note,
+                       "%s: select a job in SPOOL", verb);
+        return;
+    }
+    j = &a->jjobs.job[a->sj_tbl.vp.sel];
+    a->confirming = true;
+    a->confirm_kind = kind;
+    (void)snprintf(a->confirm_target, sizeof a->confirm_target, "%s", j->jobid);
+    (void)snprintf(a->confirm_msg, sizeof a->confirm_msg,
+                   "%s %s (%s)? [y/N]", verb, j->jobid, j->name);
+}
+
 static void confirm_exec(app *a) {
+    int k = a->confirm_kind;
+
     a->confirming = false;
-    if (a->confirm_kind == CFM_KILL) {
+    a->confirm_kind = CFM_NONE;
+    if (k == CFM_KILL) {
         if (kill((pid_t)a->confirm_pid, a->confirm_sig) == 0) {
             (void)snprintf(a->note, sizeof a->note, "sent %s (%d) to pid %d",
                            sig_name(a->confirm_sig), a->confirm_sig,
@@ -1762,13 +1879,22 @@ static void confirm_exec(app *a) {
             (void)snprintf(a->note, sizeof a->note, "kill %d: %s",
                            a->confirm_pid, strerror(errno));
         }
-    } else if (a->confirm_kind == CFM_CANCEL_AS) {
+    } else if (k == CFM_CANCEL_AS) {
         char mvs[32];
 
         (void)snprintf(mvs, sizeof mvs, "C %s", a->confirm_target);
         log_cmd(a, mvs);
+    } else if (k == CFM_JOB_HOLD || k == CFM_JOB_REL || k == CFM_JOB_CAN ||
+               k == CFM_JOB_PURGE) {
+        int act = k == CFM_JOB_HOLD    ? ZSSI_HOLD
+                  : k == CFM_JOB_REL   ? ZSSI_RELEASE
+                  : k == CFM_JOB_CAN   ? ZSSI_CANCEL
+                                       : ZSSI_PURGE;
+
+        (void)jes_modify_job(spool_work(), a->confirm_target, act, a->note,
+                             sizeof a->note);
+        spool_refresh_jobs(a);
     }
-    a->confirm_kind = CFM_NONE;
 }
 
 static void run_command(app *a, const char *cmd) {
@@ -1859,8 +1985,20 @@ static void run_command(app *a, const char *cmd) {
         ps_ask_kill(a, sig);
         break;
     }
+    case ACT_HOLD:
+        spool_ask_mod(a, CFM_JOB_HOLD, "hold");
+        break;
+    case ACT_RELEASE:
+        spool_ask_mod(a, CFM_JOB_REL, "release");
+        break;
     case ACT_CANCEL:
-        job_ask_cancel(a);
+        if (a->sec == SEC_SPOOL)
+            spool_ask_mod(a, CFM_JOB_CAN, "cancel");
+        else
+            job_ask_cancel(a);
+        break;
+    case ACT_PURGE:
+        spool_ask_mod(a, CFM_JOB_PURGE, "purge");
         break;
     case ACT_HELP:
         a->help = true;
@@ -2344,6 +2482,186 @@ static void overview_detail(tui *t, const app *a, tui_rect r) {
     draw_fields(t, r, fs, 4);
 }
 
+static const tui_col sj_cols[] = {
+    {"JOBNAME", 9, false}, {"JOBID", 9, false}, {"OWNER", 9, false},
+    {"TYPE", 5, false},    {"CLS", 4, false},   {"PHASE", 9, false},
+    {"H", 2, false},       {"RC", 10, false},
+};
+
+static const tui_col sdd_cols[] = {
+    {"DDNAME", 9, false},   {"STEP", 9, false}, {"PROC", 9, false},
+    {"LINES", 8, true},     {"DATASET", 44, false},
+};
+
+static void sj_cell(void *ctx, int row, int col, char *buf, size_t len) {
+    const app *a = ctx;
+    const jes_job *j;
+
+    if (row >= a->jjobs.njob) {
+        buf[0] = '\0';
+        return;
+    }
+    j = &a->jjobs.job[row];
+    switch (col) {
+    case 0:
+        (void)snprintf(buf, len, "%s", j->name);
+        break;
+    case 1:
+        (void)snprintf(buf, len, "%s", j->jobid);
+        break;
+    case 2:
+        (void)snprintf(buf, len, "%s", j->owner);
+        break;
+    case 3:
+        (void)snprintf(buf, len, "%s", j->type);
+        break;
+    case 4:
+        (void)snprintf(buf, len, "%s", j->cls);
+        break;
+    case 5:
+        (void)snprintf(buf, len, "%s", j->phase);
+        break;
+    case 6:
+        (void)snprintf(buf, len, "%s",
+                       j->dup_held ? "D" : (j->held ? "H" : ""));
+        break;
+    case 7:
+        (void)snprintf(buf, len, "%s", j->rc);
+        break;
+    }
+}
+
+static void sdd_cell(void *ctx, int row, int col, char *buf, size_t len) {
+    const app *a = ctx;
+    const jes_dd *d;
+
+    if (row >= a->jdds.ndd) {
+        buf[0] = '\0';
+        return;
+    }
+    d = &a->jdds.dd[row];
+    switch (col) {
+    case 0:
+        (void)snprintf(buf, len, "%s", d->ddname);
+        break;
+    case 1:
+        (void)snprintf(buf, len, "%s", d->stepname);
+        break;
+    case 2:
+        (void)snprintf(buf, len, "%s", d->procstep);
+        break;
+    case 3:
+        (void)snprintf(buf, len, "%lu", (unsigned long)d->lines);
+        break;
+    case 4:
+        (void)snprintf(buf, len, "%s", d->dsname);
+        break;
+    }
+}
+
+static void draw_spool(tui *t, app *a, tui_rect r) {
+    if (a->spool_lvl == 0) {
+        if (!a->have_jjobs) {
+            tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s",
+                       a->jjobs.err[0] != '\0' ? a->jjobs.err : "no spool");
+            return;
+        }
+        a->sj_tbl.cols = sj_cols;
+        a->sj_tbl.ncols = (int)(sizeof sj_cols / sizeof sj_cols[0]);
+        a->sj_tbl.nrows = a->jjobs.njob;
+        a->sj_tbl.cell = sj_cell;
+        a->sj_tbl.ctx = a;
+        a->sj_tbl.sort_col = -1;
+        tui_table_draw(t, r, &a->sj_tbl);
+        return;
+    }
+    if (a->spool_lvl == 1) {
+        if (r.h < 2)
+            return;
+        tui_printf(t, r.x, r.y, r.w, TUI_ACCENT, "DDs: %s  (Enter=browse, ESC=back)",
+                   a->spool_job);
+        if (!a->have_jdds) {
+            tui_printf(t, r.x, r.y + 1, r.w, TUI_BAD, "%s",
+                       a->jdds.err[0] != '\0' ? a->jdds.err : "no DDs");
+            return;
+        }
+        a->sdd_tbl.cols = sdd_cols;
+        a->sdd_tbl.ncols = (int)(sizeof sdd_cols / sizeof sdd_cols[0]);
+        a->sdd_tbl.nrows = a->jdds.ndd;
+        a->sdd_tbl.cell = sdd_cell;
+        a->sdd_tbl.ctx = a;
+        a->sdd_tbl.sort_col = -1;
+        tui_table_draw(t, (tui_rect){r.x, r.y + 1, r.w, r.h - 1}, &a->sdd_tbl);
+        return;
+    }
+    if (r.h < 2)
+        return;
+    tui_printf(t, r.x, r.y, r.w, TUI_ACCENT, "%s  (ESC=back%s)", a->spool_dd,
+               a->jspool.truncated ? ", truncated" : "");
+    if (!a->have_jspool) {
+        tui_printf(t, r.x, r.y + 1, r.w, TUI_BAD, "%s",
+                   a->jspool.err[0] != '\0' ? a->jspool.err : "unreadable");
+        return;
+    }
+    for (int i = 0; i < r.h - 1 && a->sp_vp.top + i < a->jspool.nline; i++) {
+        int idx = a->sp_vp.top + i;
+
+        tui_printf(t, r.x, r.y + 1 + i, r.w,
+                   idx == a->sp_vp.sel ? TUI_TAB_ON : TUI_PLAIN, "%s",
+                   a->jspool.line[idx]);
+    }
+}
+
+static void spool_detail(tui *t, const app *a, tui_rect r) {
+    if (a->spool_lvl == 0) {
+        const jes_job *j;
+        field f[7];
+
+        if (!a->have_jjobs || a->jjobs.njob == 0) {
+            tui_printf(t, r.x, r.y, r.w, a->have_jjobs ? TUI_META : TUI_BAD,
+                       "%s", a->have_jjobs ? "no jobs" : a->jjobs.err);
+            return;
+        }
+        j = &a->jjobs.job[a->sj_tbl.vp.sel];
+        f[0] = (field){"job", j->name, TUI_ACCENT};
+        f[1] = (field){"jobid", j->jobid, TUI_PLAIN};
+        f[2] = (field){"owner", j->owner, TUI_PLAIN};
+        f[3] = (field){"type", j->type, TUI_PLAIN};
+        f[4] = (field){"phase", j->phase, TUI_PLAIN};
+        f[5] = (field){"held",
+                       j->dup_held ? "dup" : (j->held ? "yes" : "no"),
+                       j->held ? TUI_WARN : TUI_PLAIN};
+        f[6] = (field){"rc", j->rc[0] != '\0' ? j->rc : "-", TUI_PLAIN};
+        draw_fields(t, r, f, 7);
+        return;
+    }
+    if (a->spool_lvl == 1) {
+        const jes_dd *d;
+        char ln[24];
+        field f[5];
+
+        if (!a->have_jdds || a->jdds.ndd == 0) {
+            tui_printf(t, r.x, r.y, r.w, a->have_jdds ? TUI_META : TUI_BAD,
+                       "%s", a->have_jdds ? "no DDs" : a->jdds.err);
+            return;
+        }
+        d = &a->jdds.dd[a->sdd_tbl.vp.sel];
+        (void)snprintf(ln, sizeof ln, "%lu", (unsigned long)d->lines);
+        f[0] = (field){"ddname", d->ddname, TUI_ACCENT};
+        f[1] = (field){"step", d->stepname[0] ? d->stepname : "-", TUI_PLAIN};
+        f[2] = (field){"proc", d->procstep[0] ? d->procstep : "-", TUI_PLAIN};
+        f[3] = (field){"lines", ln, TUI_PLAIN};
+        f[4] = (field){"dataset", d->dsname, TUI_META};
+        draw_fields(t, r, f, 5);
+        return;
+    }
+    tui_printf(t, r.x, r.y, r.w, TUI_META, "line %d of %d",
+               a->jspool.nline > 0 ? a->sp_vp.sel + 1 : 0, a->jspool.nline);
+    if (a->jspool.nline > 0)
+        tui_printf(t, r.x, r.y + 2, r.w, TUI_PLAIN, "%s",
+                   a->jspool.line[a->sp_vp.sel]);
+}
+
 static void detail_pane(tui *t, const app *a, tui_rect r) {
     if (a->sec == SEC_STORAGE)
         overview_detail(t, a, r);
@@ -2357,6 +2675,8 @@ static void detail_pane(tui *t, const app *a, tui_rect r) {
         ps_detail(t, a, r);
     else if (a->sec == SEC_FS)
         fs_detail(t, a, r);
+    else if (a->sec == SEC_SPOOL)
+        spool_detail(t, a, r);
     else
         log_detail(t, a, r);
 }
@@ -2394,6 +2714,8 @@ static void draw_middle(tui *t, app *a, tui_rect r) {
         draw_fs(t, a, r);
     else if (a->sec == SEC_LOG)
         draw_log(t, a, r);
+    else if (a->sec == SEC_SPOOL)
+        draw_spool(t, a, r);
     else
         draw_rows(t, a, r);
 }
@@ -2416,9 +2738,10 @@ typedef struct secrow {
 static int sec_rows(const app *a, secrow *rows, int max) {
     static const char *const flat[] = {
         "system", "jobs", "paging", "processes", "file systems", "console",
+        "spool",
     };
     static const int flat_sec[] = {
-        SEC_SYSTEM, SEC_JOBS, SEC_PAGING, SEC_PS, SEC_FS, SEC_LOG,
+        SEC_SYSTEM, SEC_JOBS, SEC_PAGING, SEC_PS, SEC_FS, SEC_LOG, SEC_SPOOL,
     };
     int n = 0, top = 0;
 
@@ -2517,6 +2840,9 @@ static void view(void *model, tui *t) {
     tui_viewport_clamp(&a->pst.vp, a->ps.nproc, body.h);
     tui_viewport_clamp(&a->fst.vp, a->fs.nfs, body.h);
     tui_viewport_clamp(&a->log_vp, a->nlog, body.h);
+    tui_viewport_clamp(&a->sj_tbl.vp, a->jjobs.njob, body.h);
+    tui_viewport_clamp(&a->sdd_tbl.vp, a->jdds.ndd, body.h > 1 ? body.h - 1 : 1);
+    tui_viewport_clamp(&a->sp_vp, a->jspool.nline, body.h > 1 ? body.h - 1 : 1);
     tui_viewport_clamp(&a->kv_vp, vrows(a), body.h);
 
     box(t, p.left, "SECTIONS", a->pane == 0);
@@ -2536,9 +2862,14 @@ static void view(void *model, tui *t) {
         tui_fill(t, 0, t->h - 2, t->w, 1, ' ', TUI_BAR);
         tui_printf(t, 1, t->h - 2, t->w - 2, TUI_WARN, "%s", a->confirm_msg);
     } else if (a->linecmd) {
-        const char *hint = a->sec == SEC_PS
-                               ? "line cmd (PS): k=SIGTERM  K=SIGKILL  ESC=cancel"
-                               : "line cmd (JOBS): c=cancel via console  ESC=cancel";
+        const char *hint =
+            a->sec == SEC_PS
+                ? "line cmd (PS): k=SIGTERM  K=SIGKILL  ESC=cancel"
+            : a->sec == SEC_SPOOL && a->spool_lvl == 0
+                ? "line cmd (SPOOL): s/?=DDs h=hold a=release c=cancel p=purge"
+            : a->sec == SEC_SPOOL && a->spool_lvl == 1
+                ? "line cmd (DD): s=browse spool file  ESC=cancel"
+                : "line cmd (JOBS): c=cancel via console  ESC=cancel";
 
         tui_fill(t, 0, t->h - 2, t->w, 1, ' ', TUI_BAR);
         tui_printf(t, 1, t->h - 2, t->w - 2, TUI_ACCENT, "%s", hint);
@@ -2738,6 +3069,21 @@ static bool update(tui_app *ui, const tui_msg *m) {
         } else if (a->sec == SEC_JOBS) {
             if (m->key == 'c' || m->key == 'C')
                 job_ask_cancel(a);
+        } else if (a->sec == SEC_SPOOL) {
+            if (a->spool_lvl == 0) {
+                if (m->key == 's' || m->key == 'S' || m->key == '?')
+                    spool_open_dds(a);
+                else if (m->key == 'h' || m->key == 'H')
+                    spool_ask_mod(a, CFM_JOB_HOLD, "hold");
+                else if (m->key == 'a' || m->key == 'A')
+                    spool_ask_mod(a, CFM_JOB_REL, "release");
+                else if (m->key == 'c' || m->key == 'C')
+                    spool_ask_mod(a, CFM_JOB_CAN, "cancel");
+                else if (m->key == 'p' || m->key == 'P')
+                    spool_ask_mod(a, CFM_JOB_PURGE, "purge");
+            } else if (a->spool_lvl == 1 && (m->key == 's' || m->key == 'S')) {
+                spool_open_file(a);
+            }
         }
         return true;
     }
@@ -2792,12 +3138,19 @@ static bool update(tui_app *ui, const tui_msg *m) {
         in->focus = true;
         return true;
     }
-    if (m->key == 'x' && (a->sec == SEC_PS || a->sec == SEC_JOBS)) {
+    if (m->key == 'x' &&
+        (a->sec == SEC_PS || a->sec == SEC_JOBS ||
+         (a->sec == SEC_SPOOL && a->spool_lvl < 2))) {
         a->linecmd = true;
         return true;
     }
     if (m->key == 'K' && a->sec == SEC_PS) {
         ps_ask_kill(a, SIGTERM);
+        return true;
+    }
+    if ((m->key == TUI_KEY_ESC || m->key == TUI_KEY_BS) &&
+        a->sec == SEC_SPOOL && a->spool_lvl > 0) {
+        a->spool_lvl--;
         return true;
     }
 
@@ -2820,6 +3173,8 @@ static bool update(tui_app *ui, const tui_msg *m) {
     }
     if (m->key == 'r') {
         collect(a);
+        if (a->sec == SEC_SPOOL && a->spool_lvl == 0)
+            spool_refresh_jobs(a);
         return true;
     }
     if (m->key == '+' || m->key == '=') {
@@ -2911,6 +3266,13 @@ static bool update(tui_app *ui, const tui_msg *m) {
                 a->popup = true;
                 a->tcb_popup = folded(a);
             }
+            return true;
+        }
+        if (a->sec == SEC_SPOOL && a->pane == 1) {
+            if (a->spool_lvl == 0)
+                spool_open_dds(a);
+            else if (a->spool_lvl == 1)
+                spool_open_file(a);
             return true;
         }
         if (a->pane == 0) {

@@ -46,9 +46,9 @@ ASFLAGS  = -fno-integrated-as -Xpreprocessor -P
 # The library is compiled into the program rather than linked as an
 # archive: one binary, and the Linux build compiles the same sources for
 # the sanitizer run.
-SRC = src/ztop.c src/vsm.c src/sys.c src/uss.c src/mdb.c src/zmcs.c tui/tui.c
-OBJ = src/zvslist.o src/zmcs.o
-HDR = src/vsm.h src/sys.h src/uss.h src/mdb.h src/zmcs.h tui/tui.h
+SRC = src/ztop.c src/vsm.c src/sys.c src/uss.c src/mdb.c src/zmcs.c src/jes.c tui/tui.c
+OBJ = src/zvslist.o src/zmcs.o src/zssi.o
+HDR = src/vsm.h src/sys.h src/uss.h src/mdb.h src/zmcs.h src/jes.h src/zssi.h tui/tui.h
 
 # Install destination (z/OS): sbin because the console (-c) needs APF.
 PREFIX   = /usr/local
@@ -94,20 +94,25 @@ src/zvslist.o: src/zvslist.S
 src/zmcs.o: src/zmcs.s
 	$(CC) $(CFLAGS) -fno-integrated-as -c -o $@ src/zmcs.s
 
+src/zssi.o: src/zssi.s
+	$(CC) $(CFLAGS) -fno-integrated-as -c -o $@ src/zssi.s
+
 check: ztop
 	./ztop
 	./ztop -a sqa
 	./ztop -a pvt
 	./ztop -j
 
-test: tests/test_vsm.c tests/test_sys.c tests/test_mdb.c src/vsm.c src/sys.c \
-    src/mdb.c tui/test_tui.c tui/tui.c
+test: tests/test_vsm.c tests/test_sys.c tests/test_mdb.c tests/test_jes.c \
+    src/vsm.c src/sys.c src/mdb.c src/jes.c tui/test_tui.c tui/tui.c
 	$(TESTCC) $(TESTFLAGS) -o tests/test_vsm tests/test_vsm.c src/vsm.c
 	./tests/test_vsm
 	$(TESTCC) $(TESTFLAGS) -Isrc -o tests/test_sys tests/test_sys.c src/sys.c
 	./tests/test_sys
 	$(TESTCC) $(TESTFLAGS) -Isrc -o tests/test_mdb tests/test_mdb.c src/mdb.c
 	./tests/test_mdb
+	$(TESTCC) $(TESTFLAGS) -Isrc -o tests/test_jes tests/test_jes.c src/jes.c
+	./tests/test_jes
 	$(TESTCC) $(TESTFLAGS) -Itui -o tui/test_tui tui/test_tui.c tui/tui.c
 	./tui/test_tui
 	@sh tests/leakcheck.sh --selftest
@@ -118,9 +123,9 @@ demo: tui/demo.c tui/tui.c
 # ztop.c needs the z/OS headers, so the tidy pass covers everything else:
 # the parser, the system helpers, the library and their tests.
 tidy:
-	clang-tidy src/vsm.c src/sys.c src/uss.c src/mdb.c src/zmcs.c \
+	clang-tidy src/vsm.c src/sys.c src/uss.c src/mdb.c src/zmcs.c src/jes.c \
 	    tui/tui.c tests/test_vsm.c tests/test_sys.c tests/test_mdb.c \
-	    tui/test_tui.c tui/demo.c -- \
+	    tests/test_jes.c tui/test_tui.c tui/demo.c -- \
 	    $(TESTFLAGS) -Isrc -Itui
 
 leakcheck: ztop
@@ -142,4 +147,4 @@ install: ztop
 	ls -E $(DESTDIR)$(SBINDIR)/ztop
 
 clean:
-	rm -f ztop $(OBJ) tests/test_vsm tests/test_sys tests/test_mdb tui/test_tui tui/demo
+	rm -f ztop $(OBJ) tests/test_vsm tests/test_sys tests/test_mdb tests/test_jes tui/test_tui tui/demo
