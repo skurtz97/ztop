@@ -66,3 +66,30 @@ bool mdb_line(const char *mdb, int len, char *job, size_t joblen, char *text,
     }
     return found != 0;
 }
+
+int mdb_walk(const char *mdb, int len, mdb_line_fn fn, void *ctx) {
+    const unsigned char *m = (const unsigned char *)mdb;
+    char job[16] = "";
+    char text[MDB_TEXT_MAX];
+    int p;
+    int count = 0;
+
+    if (mdb == nullptr || len <= 0 || fn == nullptr)
+        return 0;
+    for (p = 12; p + 4 <= len;) {
+        int olen = (m[p] << 8) | m[p + 1];
+        int otype = (m[p + 2] << 8) | m[p + 3];
+
+        if (olen < 4 || p + olen > len)
+            break;
+        if (otype == 1 && olen >= 56) {
+            trim_copy(job, sizeof job, (const char *)m + p + 48, 8);
+        } else if (otype == 4 && olen > 10) {
+            rtrim_copy(text, sizeof text, (const char *)m + p + 10, olen - 10);
+            fn(job, text, ctx);
+            count++;
+        }
+        p += olen;
+    }
+    return count;
+}

@@ -34,4 +34,14 @@ enum { MDB_TEXT_MAX = 200 };
 bool mdb_line(const char *mdb, int len, char *job, size_t joblen, char *text,
               size_t textlen);
 
+/** Callback invoked once per text object (type 4) in an MDB (handles MLWTOs). */
+typedef void (*mdb_line_fn)(const char *job, const char *text, void *ctx);
+
+/**
+ * @brief Walk every text object in an MDB copy (multi-line WTO support).
+ *
+ * @return number of text lines emitted
+ */
+int mdb_walk(const char *mdb, int len, mdb_line_fn fn, void *ctx);
+
 #endif /* ZTOP_MDB_H */

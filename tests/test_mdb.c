@@ -33,6 +33,22 @@ static void put_text(unsigned char *p, const char *line) {
     (void)memcpy(p + 10, line, (size_t)n);
 }
 
+struct mlctx {
+    int n;
+    char job[16];
+    char lines[4][64];
+};
+
+static void ml_cb(const char *job, const char *text, void *ctx) {
+    struct mlctx *mc = ctx;
+
+    if (mc->n < 4) {
+        (void)snprintf(mc->job, sizeof mc->job, "%s", job);
+        (void)snprintf(mc->lines[mc->n], sizeof mc->lines[mc->n], "%s", text);
+    }
+    mc->n++;
+}
+
 int main(void) {
     static unsigned char mdb[512];
     char job[16];
@@ -85,6 +101,25 @@ int main(void) {
     mdb[15] = 4;
     assert(
         !mdb_line((const char *)mdb, 32, job, sizeof job, text, sizeof text));
+
+    /* Multi-line WTO: two text objects in one MDB both get emitted. */
+    {
+        struct mlctx mc = {0, "", {"", "", "", ""}};
+        int off = 12;
+
+        (void)memset(mdb, 0, sizeof mdb);
+        put_general(mdb + off, "CONSOLE");
+        off += 56;
+        put_text(mdb + off, "IEE115I 15.41.30 2026.337 ACTIVITY");
+        off += 10 + 34;
+        put_text(mdb + off, "JOBS  M/S  TS USERS");
+        off += 10 + 19;
+        assert(mdb_walk((const char *)mdb, off, ml_cb, &mc) == 2);
+        assert(mc.n == 2);
+        assert(strcmp(mc.job, "CONSOLE") == 0);
+        assert(strcmp(mc.lines[0], "IEE115I 15.41.30 2026.337 ACTIVITY") == 0);
+        assert(strcmp(mc.lines[1], "JOBS  M/S  TS USERS") == 0);
+    }
 
     (void)printf("test_mdb: ok\n");
     return 0;
