@@ -468,6 +468,18 @@ typedef struct app {
     int log_next;
     bool log_on;
     char log_err[160];
+    char log_name[9];
+    unsigned int log_consid;
+    int log_act_rc;
+    int log_act_rsn;
+    int log_poll_rc;
+    int log_poll_rsn;
+    int log_cmd_rc;
+    int log_cmd_rsn;
+    int log_mdbs;
+    int log_parsed;
+    int log_last_len;
+    unsigned char log_mdb_head[16];
     tui_viewport log_vp;
     /* Row line-command and confirmation prompts (SDSF-style actions). */
     bool linecmd;
@@ -2203,10 +2215,16 @@ static void log_mdb_cb(const char *job, const char *text, void *ctx) {
 
 static void log_mdb(app *a) {
     struct zarena *z = arena_get();
+    int n;
 
     if (z == nullptr)
         return;
-    (void)mdb_walk(z->mdb, z->mdb_len, log_mdb_cb, a);
+    a->log_mdbs++;
+    a->log_last_len = z->mdb_len;
+    n = z->mdb_len < 16 ? z->mdb_len : 16;
+    if (n > 0)
+        (void)memcpy(a->log_mdb_head, z->mdb, (size_t)n);
+    a->log_parsed += mdb_walk(z->mdb, z->mdb_len, log_mdb_cb, a);
 }
 
 /* Take the console down.  Called on quit, and safe to call when it was
@@ -2242,16 +2260,42 @@ static void log_start(app *a) {
                        "console: no storage below 2 GB");
         return;
     }
-    z->creq = (zmcs_req){};
     console_name(z->creq_name);
-    z->creq.op = ZMCS_ACTIVATE;
-    z->creq.name = zmcs_addr(z->creq_name);
-    z->creq.consid = zmcs_addr(&z->creq_consid);
-    (void)zmcs(&z->creq);
-    if (z->creq.rc > 4) {
-        if (z->creq.rc == 12)
+    {
+        char base[8];
+        int blen = 0;
+
+        (void)memcpy(base, z->creq_name, 8);
+        while (blen < 8 && base[blen] != ' ')
+            blen++;
+        for (int attempt = 0; attempt < 11; attempt++) {
+            z->creq = (zmcs_req){};
+            (void)memcpy(z->creq_name, base, 8);
+            if (attempt > 0) {
+                int pos = blen < 8 ? blen : 7;
+                z->creq_name[pos] = (char)('0' + (attempt - 1));
+            }
+            z->creq_consid = 0;
+            z->creq.op = ZMCS_ACTIVATE;
+            z->creq.name = zmcs_addr(z->creq_name);
+            z->creq.consid = zmcs_addr(&z->creq_consid);
+            (void)zmcs(&z->creq);
+            if (z->creq.rc != 4)
+                break; /* 0 = activated, >4 = real error; 4 = name in use */
+        }
+    }
+    if (z->creq.rc != 0) {
+        if (z->creq.rc == 12 && z->creq.rsn == 4)
             (void)snprintf(a->log_err, sizeof a->log_err,
                            "console needs APF (extattr +a on a SETUID fs)");
+        else if (z->creq.rc == 12)
+            (void)snprintf(a->log_err, sizeof a->log_err,
+                           "MCSOPER: RACF denied %.8s (rc 12 rsn %d)",
+                           z->creq_name, z->creq.rsn);
+        else if (z->creq.rc == 4)
+            (void)snprintf(a->log_err, sizeof a->log_err,
+                           "MCSOPER: console %.8s already active (rc 4)",
+                           z->creq_name);
         else
             (void)snprintf(a->log_err, sizeof a->log_err,
                            "MCSOPER activate: rc %d rsn %d", z->creq.rc,
@@ -2260,6 +2304,14 @@ static void log_start(app *a) {
     }
     a->log_on = true;
     a->log_err[0] = '\0';
+    {
+        char info[LOG_COLS];
+        int n = snprintf(info, sizeof info,
+                         "*        console %.8s active (CONSID %08X)",
+                         z->creq_name, z->creq_consid);
+        if (n > 0)
+            log_put(a, info, n > (int)sizeof info - 1 ? (int)sizeof info - 1 : n);
+    }
 }
 
 /* Drain what is queued.  Bounded: a console burst must not stall a frame,
@@ -2283,6 +2335,8 @@ static void log_poll(app *a) {
         z->mdb_len = (int)sizeof z->mdb;
         z->creq.op = ZMCS_GETMSG;
         (void)zmcs(&z->creq);
+        a->log_poll_rc = z->creq.rc;
+        a->log_poll_rsn = z->creq.rsn;
         if (z->creq.rc == 8) /* nothing queued */
             return;
         if (z->creq.rc != 0 && z->creq.rc != 4) {
@@ -2337,6 +2391,8 @@ static void log_cmd(app *a, const char *text) {
     z->creq.rc = 0;
     z->creq.rsn = 0;
     (void)zmcs(&z->creq);
+    a->log_cmd_rc = z->creq.rc;
+    a->log_cmd_rsn = z->creq.rsn;
     if (z->creq.rc == 12) {
         (void)snprintf(a->note, sizeof a->note,
                        "cmd: needs APF (extattr +a on a SETUID fs)");
@@ -2494,22 +2550,45 @@ static void fs_detail(tui *t, const app *a, tui_rect r) {
 }
 
 static void log_detail(tui *t, const app *a, tui_rect r) {
-    char n[32];
+    char n[48];
+    int row = r.y;
 
     if (!a->log_on) {
-        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s",
+        tui_printf(t, r.x, row, r.w, TUI_BAD, "%s",
                    a->log_err[0] != '\0' ? a->log_err : "closed");
         return;
     }
     if (a->nlog == 0) {
-        tui_printf(t, r.x, r.y, r.w, TUI_META, "no messages yet");
-        return;
+        tui_printf(t, r.x, row, r.w, TUI_META, "no messages yet");
+        row += 2;
+    } else {
+        (void)snprintf(n, sizeof n, "%d of %d", a->log_vp.sel + 1, a->nlog);
+        tui_printf(t, r.x, row, r.w, TUI_META, "%s", n);
+        tui_printf(t, r.x, row + 2, r.w, TUI_PLAIN, "%s",
+                   log_at(a, a->log_vp.sel));
+        row += 4;
+        if (a->nlog >= LOG_LINES) {
+            tui_printf(t, r.x, row, r.w, TUI_META, "oldest dropped");
+            row += 2;
+        }
     }
-    (void)snprintf(n, sizeof n, "%d of %d", a->log_vp.sel + 1, a->nlog);
-    tui_printf(t, r.x, r.y, r.w, TUI_META, "%s", n);
-    tui_printf(t, r.x, r.y + 2, r.w, TUI_PLAIN, "%s", log_at(a, a->log_vp.sel));
-    if (a->nlog >= LOG_LINES)
-        tui_printf(t, r.x, r.y + 4, r.w, TUI_META, "oldest dropped");
+    if (row + 3 < r.y + r.h) {
+        tui_printf(t, r.x, row++, r.w, TUI_META,
+                   "emcs %-8s id=%08X act=%d/%d", a->log_name, a->log_consid,
+                   a->log_act_rc, a->log_act_rsn);
+        tui_printf(t, r.x, row++, r.w, TUI_META,
+                   "poll=%d/%d cmd=%d/%d mdb=%d/%d len=%d", a->log_poll_rc,
+                   a->log_poll_rsn, a->log_cmd_rc, a->log_cmd_rsn, a->log_mdbs,
+                   a->log_parsed, a->log_last_len);
+        if (a->log_last_len > 0 && row < r.y + r.h) {
+            char hx[40];
+            int k = a->log_last_len < 16 ? a->log_last_len : 16;
+
+            for (int i = 0; i < k; i++)
+                (void)snprintf(hx + i * 2, 3, "%02X", a->log_mdb_head[i]);
+            tui_printf(t, r.x, row++, r.w, TUI_META, "mdb=%s", hx);
+        }
+    }
 }
 
 static void storage_detail(tui *t, const app *a, tui_rect r) {
