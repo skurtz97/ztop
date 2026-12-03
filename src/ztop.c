@@ -2568,11 +2568,7 @@ static void draw_spool(tui *t, app *a, tui_rect r) {
         }
         a->sj_tbl.cols = sj_cols;
         a->sj_tbl.ncols = (int)(sizeof sj_cols / sizeof sj_cols[0]);
-        a->sj_tbl.nrows = a->jjobs.njob;
-        a->sj_tbl.cell = sj_cell;
-        a->sj_tbl.ctx = a;
-        a->sj_tbl.sort_col = -1;
-        tui_table_draw(t, r, &a->sj_tbl);
+        tui_table_draw(t, r, &a->sj_tbl, a->jjobs.njob, sj_cell, nullptr, a);
         return;
     }
     if (a->spool_lvl == 1) {
@@ -2587,11 +2583,8 @@ static void draw_spool(tui *t, app *a, tui_rect r) {
         }
         a->sdd_tbl.cols = sdd_cols;
         a->sdd_tbl.ncols = (int)(sizeof sdd_cols / sizeof sdd_cols[0]);
-        a->sdd_tbl.nrows = a->jdds.ndd;
-        a->sdd_tbl.cell = sdd_cell;
-        a->sdd_tbl.ctx = a;
-        a->sdd_tbl.sort_col = -1;
-        tui_table_draw(t, (tui_rect){r.x, r.y + 1, r.w, r.h - 1}, &a->sdd_tbl);
+        tui_table_draw(t, (tui_rect){r.x, r.y + 1, r.w, r.h - 1}, &a->sdd_tbl,
+                       a->jdds.ndd, sdd_cell, nullptr, a);
         return;
     }
     if (r.h < 2)
@@ -3148,7 +3141,7 @@ static bool update(tui_app *ui, const tui_msg *m) {
         ps_ask_kill(a, SIGTERM);
         return true;
     }
-    if ((m->key == TUI_KEY_ESC || m->key == TUI_KEY_BS) &&
+    if ((m->key == TUI_KEY_ESC || m->key == TUI_KEY_DEL) &&
         a->sec == SEC_SPOOL && a->spool_lvl > 0) {
         a->spool_lvl--;
         return true;
