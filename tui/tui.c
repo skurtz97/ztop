@@ -1287,6 +1287,27 @@ void tui_sparkline(tui *t, int x, int y, const unsigned char *vals, int n,
     }
 }
 
+tui_rect tui_modal_open(tui *t, int w, int h, const char *title,
+                        const char *footer) {
+    int maxw = t->w - 2;
+    int maxh = t->h - 4;
+    int bw, bh, x, y;
+
+    if (maxw < 12 || maxh < 5)
+        return (tui_rect){0, 0, 0, 0};
+    bw = w < 12 ? 12 : (w > maxw ? maxw : w);
+    bh = h < 5 ? 5 : (h > maxh ? maxh : h);
+    x = (t->w - bw) / 2;
+    y = 1 + (t->h - 2 - bh) / 2;
+    if (y < 1)
+        y = 1;
+    tui_fill(t, x, y, bw, bh, ' ', TUI_PLAIN);
+    tui_box_frame(t, x, y, bw, bh, TUI_ACCENT, title, TUI_ACCENT);
+    if (footer != nullptr && footer[0] != '\0' && bw > 6)
+        tui_printf(t, x + 2, y + bh - 1, bw - 4, TUI_META, " %s ", footer);
+    return (tui_rect){x + 2, y + 1, bw - 4, bh - 2};
+}
+
 void tui_statusbar(tui *t, const char *left, const char *right) {
     int y = t->h - 1;
 
