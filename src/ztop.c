@@ -29,9 +29,10 @@
 
 static const char ZTOP_VERSION[] = "0.4";
 
-/* The console is opt-in: opening it calls MODESET, and an unauthorized
- * program does not get a return code from that, it gets S047. */
-static bool console_opt;
+/* The console is on by default in interactive mode: src/zmcs.s checks
+ * TESTAUTH FCTN=1 before MODESET, so an unauthorized run returns rc 12
+ * cleanly instead of abending S047. */
+static bool console_opt = true;
 
 /* The stub in src/zmcs.s addresses these fields by offset, and those are
  * the -m32 offsets: a pointer is 4 bytes there, so the same struct on a
@@ -1533,7 +1534,7 @@ static const command commands[] = {
     {"page", "paging", "", "auxiliary storage", SEC_PAGING},
     {"ps", nullptr, "", "processes", SEC_PS},
     {"fs", nullptr, "", "file systems", SEC_FS},
-    {"log", "console", "", "the MCS console (-c)", SEC_LOG},
+    {"log", "console", "", "the MCS console", SEC_LOG},
     {"spool", "st", "", "JES2 spool jobs, DDs and output", SEC_SPOOL},
     {"sort", nullptr, "<column>", "sort this table", ACT_SORT},
     {"filter", nullptr, "<text>", "filter, empty clears", ACT_FILTER},
@@ -1801,8 +1802,7 @@ static void job_ask_cancel(app *a) {
         return;
     }
     if (!a->log_on) {
-        (void)snprintf(a->note, sizeof a->note,
-                       "cancel: console not open (start with -c)");
+        (void)snprintf(a->note, sizeof a->note, "cancel: console not active");
         return;
     }
     j = &a->sys.job[a->job_order[a->jobs.vp.sel]];
@@ -2358,8 +2358,7 @@ static void log_cmd(app *a, const char *text) {
     int n;
 
     if (!a->log_on) {
-        (void)snprintf(a->note, sizeof a->note,
-                       "cmd: console not open (start with -c)");
+        (void)snprintf(a->note, sizeof a->note, "cmd: console not active");
         return;
     }
     while (*text == ' ')
@@ -3143,8 +3142,7 @@ static void usage(FILE *f) {
         "  -p  auxiliary storage: page data sets, local paging, VIO journal\n"
         "  -x  dump the VSMLIST work and data areas (one-shot only)\n"
         "  -d  force the interactive view (the default on a terminal)\n"
-        "  -c  open the MCS console for the LOG view (needs APF, see\n"
-        "      make auth; an unauthorized program ends with S047)\n"
+        "  -c  accepted for compatibility (console is on by default when APF)\n"
         "  -h  this text\n");
 }
 
