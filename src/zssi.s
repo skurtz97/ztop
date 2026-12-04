@@ -28,6 +28,7 @@ ZS_REGS  EQU   192                 caller's 64-bit R2..R13
 ZOP_REQ  EQU   0                   IEFSSREQ
 ZOP_MOD  EQU   1                   SSI 85 IAZSSJM
 ZOP_DYN  EQU   2                   DYNALLOC (SVC 99)
+ZOP_APF  EQU   3                   CSVAPF REQUEST=LIST
 *
 * Layout inside the 2048-byte work buffer at ZS_PTR for ZOP_MOD:
 *   +0   SSOB (28 bytes, padded to 32)
@@ -64,6 +65,8 @@ MOD_SSJM EQU   72
          BE    DOMOD
          CHI   R3,ZOP_DYN
          BE    DODYN
+         CHI   R3,ZOP_APF
+         BE    DOAPF
          LA    R15,4
          B     DONE
 *
@@ -87,6 +90,21 @@ DODYN    DS    0H
          LA    R1,ZS_RBP(,R11)
          DYNALLOC
          ST    R15,ZS_RC(,R11)
+         B     DONE
+*
+* ZOP_APF: CSVAPF REQUEST=LIST (problem state, no APF required).
+* ZS_PTR = 31-bit answer area, ZS_ACT = answer length, ZS_RBP = 31-bit
+* reentrant MF=(E) parameter list buffer below 2 GB.
+*
+DOAPF    DS    0H
+         L     R4,ZS_PTR(,R11)
+         L     R10,ZS_RBP(,R11)
+         CSVAPF REQUEST=LIST,                                          X
+               ANSAREA=(R4),                                           X
+               ANSLEN=APFLEN,                                          X
+               RETCODE=ZS_RC(R11),                                     X
+               RSNCODE=ZS_RSN(R11),                                    X
+               MF=(E,(R10),COMPLETE)
          B     DONE
 *
 * ZOP_MOD: Directed SSI 85 (IAZSSJM) to JES2 for one jobid, sync,
@@ -165,6 +183,7 @@ DONE     DS    0H
          BR    R14
 *
 HIBITS   DC    X'80000000'
+APFLEN   DC    F'65536'
          LTORG
 *
 * System DSECTs for IEFSSREQ and ZOP_MOD.
