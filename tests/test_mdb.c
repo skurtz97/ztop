@@ -49,6 +49,23 @@ static void ml_cb(const char *job, const char *text, void *ctx) {
     mc->n++;
 }
 
+struct tsctx {
+    int n;
+    char ts[12];
+    char job[16];
+    char line[64];
+};
+
+static void ts_cb(const char *ts, const char *job, const char *text,
+                  void *ctx) {
+    struct tsctx *tc = ctx;
+
+    (void)snprintf(tc->ts, sizeof tc->ts, "%s", ts);
+    (void)snprintf(tc->job, sizeof tc->job, "%s", job);
+    (void)snprintf(tc->line, sizeof tc->line, "%s", text);
+    tc->n++;
+}
+
 int main(void) {
     static unsigned char mdb[512];
     char job[16];
@@ -119,6 +136,24 @@ int main(void) {
         assert(strcmp(mc.job, "CONSOLE") == 0);
         assert(strcmp(mc.lines[0], "IEE115I 15.41.30 2026.337 ACTIVITY") == 0);
         assert(strcmp(mc.lines[1], "JOBS  M/S  TS USERS") == 0);
+    }
+
+    /* Timestamp extraction from MDBG +8 (MDBGTIMH). */
+    {
+        struct tsctx tc = {0, "", "", ""};
+        int off = 12;
+
+        (void)memset(mdb, 0, sizeof mdb);
+        put_general(mdb + off, "JES2");
+        (void)memcpy(mdb + off + 8, "23.14.05", 8);
+        off += 56;
+        put_text(mdb + off, "$HASP373 JOB1 STARTED");
+        off += 10 + 21;
+        assert(mdb_walk_ts((const char *)mdb, off, ts_cb, &tc) == 1);
+        assert(tc.n == 1);
+        assert(strcmp(tc.ts, "23.14.05") == 0);
+        assert(strcmp(tc.job, "JES2") == 0);
+        assert(strcmp(tc.line, "$HASP373 JOB1 STARTED") == 0);
     }
 
     (void)printf("test_mdb: ok\n");
