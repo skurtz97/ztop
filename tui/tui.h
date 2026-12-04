@@ -110,6 +110,8 @@ enum { TUI_MAX_H = 200 };
 void tui_split_v(tui_rect r, int top_h, tui_rect *top, tui_rect *bot);
 /** @brief Cut @p r into a left band of @p left_w columns and the rest. */
 void tui_split_h(tui_rect r, int left_w, tui_rect *left, tui_rect *right);
+/** @brief Split @p r into a 2x2 grid of sub-panels (TL, TR, BL, BR). */
+void tui_grid_2x2(tui_rect r, tui_rect out[4]);
 /** @brief Shrink @p r by @p dx columns and @p dy rows on every side. */
 tui_rect tui_inset(tui_rect r, int dx, int dy);
 /** @brief True when cell (@p x, @p y) is inside @p r. */
@@ -284,6 +286,10 @@ void tui_statusbar(tui *t, const char *left, const char *right);
 
 /** Render an inline action bar where "[key]Label" segments become keycap pills. */
 void tui_action_bar(tui *t, int x, int y, int w, const char *spec);
+
+/** @brief Draw one aligned key/value row inside @p r with a guaranteed gap. */
+void tui_kv(tui *t, tui_rect r, int row, int label_w, const char *label,
+            const char *value, tui_style val_st);
 
 #ifdef __cplusplus
 }

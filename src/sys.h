@@ -43,18 +43,53 @@ typedef struct zipl {
 /** @brief What the system view shows. */
 typedef struct zsys {
     char sysname[9];
+    char sysplex[9];
+    char smfid[5];
+    char clone[3];
+    char prod_name[17]; /**< ECVTPNAM, e.g. z/OS */
+    char prod_ver[16];  /**< ECVTPVER.ECVTPREL.ECVTPMOD */
+    char prodn[9];      /**< CVTPRODN, e.g. SP7.3.1 */
+    char prodi[9];      /**< CVTPRODI, e.g. HBB77E0 */
     char host[65];
     char os[64];
     char machine[32];
+    char cpu_type[5];   /**< 4-digit IBM Z machine type (e.g. 3932) */
+    char cpu_serial[7]; /**< 6-digit processor serial from PCCACPID */
+    char cpu_id[13];    /**< raw 12-char PCCACPID */
+    char hw_name[9];    /**< ECVTHDNM: CEC / hardware name */
+    char lpar_name[9];  /**< ECVTLPNM: LPAR name */
+    char vm_name[9];    /**< ECVTVMNM: z/VM guest userid if under VM */
+    unsigned int lpar_num;   /**< CSDPLPN: PR/SM LPAR number */
+    unsigned int cpus_online;/**< CSDCPUOL: online CPUs */
+    char ipl_vol[7];    /**< SYSRES volser from CVTSYSAD UCBVOLI */
+    char ipl_dev[5];    /**< SYSRES device number from UCBCHAN */
+    char loadparm[9];   /**< ECVTLOAD / IPALPARM */
+    char loadxx[3];     /**< IPALOADS: LOADxx suffix */
+    char nucid[2];      /**< IPANUCID: nucleus ID */
+    char syscat[45];    /**< master catalog from IPASCAT */
     unsigned int slots; /**< ASVT entries, used or free */
     int njobs;
     zjob job[ZJOB_MAX];
     bool ipl_ok;
     zipl ipl;
-    uint64_t real_k; /**< real storage online at IPL, in K */
+    uint64_t real_k;       /**< real storage online at IPL, in K (CVTRLSTG) */
+    uint64_t real_frames;  /**< RCEPOOL: online 4K real frames */
+    uint64_t avail_frames; /**< RCEAFC: available 4K real frames */
     uint32_t cvt;
+    uint32_t ecvt;
     uint32_t smca;
+    uint32_t csd;
+    uint32_t rce;
+    uint32_t ipa;
+    uint32_t pccat;
 } zsys;
+
+/** @brief Parse 12-char PCCACPID (VVSSSSSSMMMM) into serial and machine type. */
+bool zsys_parse_cpuid(const char *cpuid, char *serial, size_t serial_len,
+                      char *type, size_t type_len);
+
+/** @brief Human-readable IBM Z generation for a 4-digit machine type, or "". */
+const char *zsys_model_name(const char *type);
 
 /**
  * @brief Decode SMCAIDTE (0CYYDDDF, packed) and SMCAITME (hundredths).

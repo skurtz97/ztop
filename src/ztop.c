@@ -1362,12 +1362,37 @@ static int build_rows(const app *a, kvrow *rows, int max) {
     int n = 0;
 
     if (a->sec == SEC_SYSTEM) {
+        const char *mname;
+
         if (!a->have_sys)
             return 0;
         row(&rows[n++], "system", z->sysname, TUI_ACCENT);
-        row(&rows[n++], "host", z->host, TUI_PLAIN);
-        row(&rows[n++], "release", z->os, TUI_PLAIN);
-        row(&rows[n++], "machine", z->machine, TUI_PLAIN);
+        if (z->sysplex[0] != '\0')
+            row(&rows[n++], "sysplex", z->sysplex, TUI_PLAIN);
+        if (z->prod_name[0] != '\0' && z->prod_ver[0] != '\0') {
+            (void)snprintf(b, sizeof b, "%s %s", z->prod_name, z->prod_ver);
+            row(&rows[n++], "product", b, TUI_PLAIN);
+        } else {
+            row(&rows[n++], "release", z->os, TUI_PLAIN);
+        }
+        mname = zsys_model_name(z->cpu_type);
+        if (z->cpu_type[0] != '\0') {
+            if (mname[0] != '\0')
+                (void)snprintf(b, sizeof b, "%s (%s)", z->cpu_type, mname);
+            else
+                (void)snprintf(b, sizeof b, "%s", z->cpu_type);
+            row(&rows[n++], "processor", b, TUI_ACCENT);
+        }
+        if (z->cpu_serial[0] != '\0')
+            row(&rows[n++], "cpu serial", z->cpu_serial, TUI_PLAIN);
+        if (z->cpus_online > 0) {
+            (void)snprintf(b, sizeof b, "%u online", z->cpus_online);
+            row(&rows[n++], "cpus", b, TUI_GOOD);
+        }
+        if (z->lpar_name[0] != '\0') {
+            (void)snprintf(b, sizeof b, "%s (#%u)", z->lpar_name, z->lpar_num);
+            row(&rows[n++], "lpar", b, TUI_PLAIN);
+        }
         if (z->ipl_ok) {
             (void)snprintf(b, sizeof b, "%04u-%02u-%02u %02u:%02u:%02u",
                            z->ipl.year, z->ipl.month, z->ipl.day, z->ipl.hour,
@@ -1376,18 +1401,17 @@ static int build_rows(const app *a, kvrow *rows, int max) {
             (void)snprintf(b, sizeof b, "-");
         }
         row(&rows[n++], "ipl", b, TUI_PLAIN);
-        human(z->real_k * 1024, b, sizeof b);
-        row(&rows[n++], "real", b, TUI_PLAIN);
+        if (z->ipl_vol[0] != '\0') {
+            (void)snprintf(b, sizeof b, "%s (%s)", z->ipl_vol, z->ipl_dev);
+            row(&rows[n++], "sysres", b, TUI_PLAIN);
+        }
+        if (z->real_frames > 0)
+            human(z->real_frames * 4096ULL, b, sizeof b);
+        else
+            human(z->real_k * 1024ULL, b, sizeof b);
+        row(&rows[n++], "real storage", b, TUI_PLAIN);
         (void)snprintf(b, sizeof b, "%d of %u slots", z->njobs, z->slots);
-        row(&rows[n++], "address spaces", b, TUI_PLAIN);
-        if (a->info[0].unalloc_valid) {
-            human(a->info[0].unalloc, b, sizeof b);
-            row(&rows[n++], "csa unalloc", b, TUI_PLAIN);
-        }
-        if (a->info[3].unalloc_valid) {
-            human(a->info[3].unalloc, b, sizeof b);
-            row(&rows[n++], "pvt unalloc", b, TUI_PLAIN);
-        }
+        row(&rows[n++], "addr spaces", b, TUI_PLAIN);
         return n;
     }
 
@@ -1432,11 +1456,213 @@ static void draw_rows(tui *t, app *a, tui_rect r) {
     tui_viewport_clamp(&a->kv_vp, n, r.h);
     for (int i = 0; i < r.h && a->kv_vp.top + i < n; i++) {
         const kvrow *k = &rows[a->kv_vp.top + i];
-        tui_style st = a->kv_vp.top + i == a->kv_vp.sel ? TUI_TAB_ON : k->st;
+        bool on = a->kv_vp.top + i == a->kv_vp.sel;
+        tui_style st = on ? TUI_TAB_ON : k->st;
 
-        tui_printf(t, r.x, r.y + i, 13, st, "%-13.13s", k->label);
-        tui_printf(t, r.x + 13, r.y + i, r.w - 13, st, "%.*s", r.w - 13,
-                   k->value);
+        if (on)
+            tui_fill(t, r.x, r.y + i, r.w, 1, ' ', TUI_TAB_ON);
+        tui_printf(t, r.x, r.y + i, 14, on ? TUI_TAB_ON : TUI_META, "%-14.14s",
+                   k->label);
+        if (r.w > 15)
+            tui_printf(t, r.x + 15, r.y + i, r.w - 15, st, "%.*s", r.w - 15,
+                       k->value);
+    }
+}
+
+static void format_uptime(const zipl *ipl, char *buf, size_t len) {
+    struct tm tm = {};
+    time_t t_ipl, t_now;
+    long diff, days, hrs, mins;
+
+    tm.tm_year = (int)ipl->year - 1900;
+    tm.tm_mon = (int)ipl->month - 1;
+    tm.tm_mday = (int)ipl->day;
+    tm.tm_hour = (int)ipl->hour;
+    tm.tm_min = (int)ipl->minute;
+    tm.tm_sec = (int)ipl->second;
+    tm.tm_isdst = -1;
+    t_ipl = mktime(&tm);
+    t_now = time(nullptr);
+    if (t_ipl == (time_t)-1 || t_now < t_ipl) {
+        (void)snprintf(buf, len, "-");
+        return;
+    }
+    diff = (long)(t_now - t_ipl);
+    days = diff / 86400;
+    hrs = (diff % 86400) / 3600;
+    mins = (diff % 3600) / 60;
+    if (days > 0)
+        (void)snprintf(buf, len, "%ldd %ldh %ldm", days, hrs, mins);
+    else
+        (void)snprintf(buf, len, "%ldh %ldm", hrs, mins);
+}
+
+static void draw_card_bar(tui *t, tui_rect b, int row, int lw,
+                          const char *label, int p, const char *note) {
+    int y = b.y + row;
+    int bw;
+
+    if (row < 0 || row >= b.h || b.w <= lw + 4)
+        return;
+    tui_printf(t, b.x, y, lw, TUI_META, "%-*.*s", lw, lw, label);
+    bw = b.w - lw - 1;
+    if (note != nullptr && note[0] != '\0') {
+        int nlen = (int)strlen(note);
+
+        if (bw > nlen + 8) {
+            tui_progress(t, b.x + lw + 1, y, bw - nlen - 1, p);
+            tui_printf(t, b.x + b.w - nlen, y, nlen, TUI_PLAIN, "%s", note);
+            return;
+        }
+    }
+    tui_progress(t, b.x + lw + 1, y, bw, p);
+}
+
+/* Multi-panel 2x2 SYSTEM dashboard: Identity/OS, Processor/Hardware,
+ * IPL/Configuration, and Storage/Workload. */
+static void draw_system_dashboard(tui *t, app *a, tui_rect r) {
+    const zsys *z = &a->sys;
+    tui_rect card[4], b;
+    char v[64], v2[32];
+    const char *mname;
+    int lw = 11;
+
+    if (!a->have_sys) {
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s", a->sys_err);
+        return;
+    }
+    if (r.w < 54 || r.h < 14) {
+        draw_rows(t, a, r);
+        return;
+    }
+    tui_grid_2x2(r, card);
+
+    /* Card 0 (TL): Identity & OS */
+    tui_box_frame(t, card[0].x, card[0].y, card[0].w, card[0].h, TUI_FRAME,
+                  "IDENTITY & OS", TUI_ACCENT);
+    b = pane_body(card[0]);
+    tui_kv(t, b, 0, lw, "System", z->sysname, TUI_ACCENT);
+    tui_kv(t, b, 1, lw, "Sysplex", z->sysplex[0] ? z->sysplex : "-", TUI_PLAIN);
+    (void)snprintf(v, sizeof v, "%s  clone %s", z->smfid[0] ? z->smfid : "-",
+                   z->clone[0] ? z->clone : "-");
+    tui_kv(t, b, 2, lw, "SMF / Clone", v, TUI_PLAIN);
+    if (z->prod_name[0] != '\0' && z->prod_ver[0] != '\0')
+        (void)snprintf(v, sizeof v, "%s %s", z->prod_name, z->prod_ver);
+    else
+        (void)snprintf(v, sizeof v, "%s", z->os);
+    tui_kv(t, b, 3, lw, "Product", v, TUI_GOOD);
+    (void)snprintf(v, sizeof v, "%s / %s", z->prodn[0] ? z->prodn : "-",
+                   z->prodi[0] ? z->prodi : "-");
+    tui_kv(t, b, 4, lw, "Control/FMID", v, TUI_PLAIN);
+    tui_kv(t, b, 5, lw, "Host", z->host[0] ? z->host : "-", TUI_META);
+
+    /* Card 1 (TR): Processor & Hardware */
+    tui_box_frame(t, card[1].x, card[1].y, card[1].w, card[1].h, TUI_FRAME,
+                  "PROCESSOR & HARDWARE", TUI_ACCENT);
+    b = pane_body(card[1]);
+    mname = zsys_model_name(z->cpu_type);
+    if (z->cpu_type[0] != '\0' && mname[0] != '\0')
+        (void)snprintf(v, sizeof v, "%s (%s)", z->cpu_type, mname);
+    else if (z->cpu_type[0] != '\0')
+        (void)snprintf(v, sizeof v, "%s", z->cpu_type);
+    else
+        (void)snprintf(v, sizeof v, "%s", z->machine[0] ? z->machine : "-");
+    tui_kv(t, b, 0, lw, "Type", v, TUI_ACCENT);
+    tui_kv(t, b, 1, lw, "CPU Serial",
+           z->cpu_serial[0] ? z->cpu_serial : "-", TUI_PLAIN);
+    if (z->cpus_online > 0)
+        (void)snprintf(v, sizeof v, "%u online", z->cpus_online);
+    else
+        (void)snprintf(v, sizeof v, "-");
+    tui_kv(t, b, 2, lw, "Processors", v, TUI_GOOD);
+    tui_kv(t, b, 3, lw, "CEC Name", z->hw_name[0] ? z->hw_name : "-",
+           TUI_PLAIN);
+    if (z->lpar_name[0] != '\0')
+        (void)snprintf(v, sizeof v, "%s (LPAR #%u)", z->lpar_name, z->lpar_num);
+    else
+        (void)snprintf(v, sizeof v, "-");
+    tui_kv(t, b, 4, lw, "LPAR", v, TUI_PLAIN);
+    tui_kv(t, b, 5, lw, "z/VM Guest",
+           z->vm_name[0] ? z->vm_name : "native LPAR", TUI_META);
+
+    /* Card 2 (BL): IPL & Configuration */
+    tui_box_frame(t, card[2].x, card[2].y, card[2].w, card[2].h, TUI_FRAME,
+                  "IPL & CONFIGURATION", TUI_ACCENT);
+    b = pane_body(card[2]);
+    if (z->ipl_ok) {
+        (void)snprintf(v, sizeof v, "%04u-%02u-%02u %02u:%02u:%02u",
+                       z->ipl.year, z->ipl.month, z->ipl.day, z->ipl.hour,
+                       z->ipl.minute, z->ipl.second);
+        format_uptime(&z->ipl, v2, sizeof v2);
+    } else {
+        (void)snprintf(v, sizeof v, "-");
+        (void)snprintf(v2, sizeof v2, "-");
+    }
+    tui_kv(t, b, 0, lw, "IPL Time", v, TUI_PLAIN);
+    tui_kv(t, b, 1, lw, "Uptime", v2, TUI_GOOD);
+    if (z->ipl_vol[0] != '\0')
+        (void)snprintf(v, sizeof v, "%s (dev %s)", z->ipl_vol, z->ipl_dev);
+    else
+        (void)snprintf(v, sizeof v, "-");
+    tui_kv(t, b, 2, lw, "SYSRES", v, TUI_ACCENT);
+    tui_kv(t, b, 3, lw, "LOADPARM", z->loadparm[0] ? z->loadparm : "-",
+           TUI_PLAIN);
+    (void)snprintf(v, sizeof v, "LOAD%s  NUC %s",
+                   z->loadxx[0] ? z->loadxx : "--",
+                   z->nucid[0] ? z->nucid : "-");
+    tui_kv(t, b, 4, lw, "LOADxx/Nuc", v, TUI_PLAIN);
+    tui_kv(t, b, 5, lw, "Master Cat", z->syscat[0] ? z->syscat : "-",
+           TUI_META);
+
+    /* Card 3 (BR): Storage & Workload */
+    tui_box_frame(t, card[3].x, card[3].y, card[3].w, card[3].h, TUI_FRAME,
+                  "STORAGE & WORKLOAD", TUI_ACCENT);
+    b = pane_body(card[3]);
+    {
+        uint64_t real_bytes = z->real_frames > 0 ? z->real_frames * 4096ULL
+                                                 : z->real_k * 1024ULL;
+        int real_pct = -1;
+        int as_pct = z->slots > 0 ? (int)((uint64_t)z->njobs * 100ULL / z->slots)
+                                  : -1;
+        int tso_cnt = 0;
+
+        for (int i = 0; i < z->njobs; i++)
+            if (z->job[i].tsb != 0)
+                tso_cnt++;
+        human(real_bytes, v, sizeof v);
+        if (z->real_frames > 0 && z->avail_frames <= z->real_frames) {
+            uint64_t avail_b = z->avail_frames * 4096ULL;
+            char ab[16];
+
+            human(avail_b, ab, sizeof ab);
+            real_pct = (int)(((z->real_frames - z->avail_frames) * 100ULL) /
+                             z->real_frames);
+            (void)snprintf(v2, sizeof v2, "%s (%s free)", v, ab);
+        } else {
+            (void)snprintf(v2, sizeof v2, "%s", v);
+        }
+        tui_kv(t, b, 0, lw, "Real Mem", v2, TUI_PLAIN);
+        draw_card_bar(t, b, 1, lw, "Real Used", real_pct, nullptr);
+        (void)snprintf(v, sizeof v, "%d/%u", z->njobs, z->slots);
+        draw_card_bar(t, b, 2, lw, "Addr Spaces", as_pct, v);
+        (void)snprintf(v, sizeof v, "%d active", tso_cnt);
+        tui_kv(t, b, 3, lw, "TSO Users", v, tso_cnt > 0 ? TUI_ACCENT : TUI_META);
+        if (a->have[0]) {
+            if (a->info[0].unalloc_valid)
+                human(a->info[0].unalloc, v, sizeof v);
+            else
+                v[0] = '\0';
+            draw_card_bar(t, b, 4, lw, "CSA Used", pct(&a->info[0]),
+                          v[0] ? v : nullptr);
+        }
+        if (a->have[3]) {
+            if (a->info[3].unalloc_valid)
+                human(a->info[3].unalloc, v, sizeof v);
+            else
+                v[0] = '\0';
+            draw_card_bar(t, b, 5, lw, "PVT Used", pct(&a->info[3]),
+                          v[0] ? v : nullptr);
+        }
     }
 }
 
@@ -2930,6 +3156,33 @@ static void kv_detail(tui *t, const app *a, tui_rect r) {
     tui_printf(t, r.x, r.y + 3, r.w, TUI_META, "%d of %d", i + 1, n);
 }
 
+static void system_detail(tui *t, const app *a, tui_rect r) {
+    const zsys *z = &a->sys;
+    char cvt_s[16], ecvt_s[16], smca_s[16], csd_s[16], rce_s[16], ipa_s[16];
+    field f[8];
+    int n = 0;
+
+    if (!a->have_sys) {
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s", a->sys_err);
+        return;
+    }
+    (void)snprintf(cvt_s, sizeof cvt_s, "%08X", (unsigned)z->cvt);
+    (void)snprintf(ecvt_s, sizeof ecvt_s, "%08X", (unsigned)z->ecvt);
+    (void)snprintf(smca_s, sizeof smca_s, "%08X", (unsigned)z->smca);
+    (void)snprintf(csd_s, sizeof csd_s, "%08X", (unsigned)z->csd);
+    (void)snprintf(rce_s, sizeof rce_s, "%08X", (unsigned)z->rce);
+    (void)snprintf(ipa_s, sizeof ipa_s, "%08X", (unsigned)z->ipa);
+    f[n++] = (field){"cpuid", z->cpu_id[0] ? z->cpu_id : "-", TUI_ACCENT};
+    f[n++] = (field){"uss os", z->os[0] ? z->os : "-", TUI_PLAIN};
+    f[n++] = (field){"cvt", cvt_s, TUI_META};
+    f[n++] = (field){"ecvt", ecvt_s, TUI_META};
+    f[n++] = (field){"smca", smca_s, TUI_META};
+    f[n++] = (field){"csd", csd_s, TUI_META};
+    f[n++] = (field){"rce", rce_s, TUI_META};
+    f[n++] = (field){"ipa", ipa_s, TUI_META};
+    draw_fields(t, r, f, n);
+}
+
 static void job_detail(tui *t, const app *a, tui_rect r) {
     const zjob *j;
     char asid[16], ascb[16], of[32];
@@ -4039,7 +4292,9 @@ static void detail_pane(tui *t, const app *a, tui_rect r) {
         overview_detail(t, a, r);
     else if (a->sec <= SEC_PVT)
         storage_detail(t, a, r);
-    else if (a->sec == SEC_SYSTEM || a->sec == SEC_PAGING)
+    else if (a->sec == SEC_SYSTEM)
+        system_detail(t, a, r);
+    else if (a->sec == SEC_PAGING)
         kv_detail(t, a, r);
     else if (a->sec == SEC_JOBS)
         job_detail(t, a, r);
@@ -4149,6 +4404,8 @@ static void draw_middle(tui *t, app *a, tui_rect r) {
         draw_syms(t, a, r);
     else if (a->sec == SEC_USERS)
         draw_users(t, a, r);
+    else if (a->sec == SEC_SYSTEM)
+        draw_system_dashboard(t, a, r);
     else
         draw_rows(t, a, r);
 }
