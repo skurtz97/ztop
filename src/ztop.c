@@ -3543,9 +3543,10 @@ static void overview_detail(tui *t, const app *a, tui_rect r) {
 }
 
 static const tui_col sj_cols[] = {
-    {"JOBNAME", 9, false}, {"JOBID", 9, false}, {"OWNER", 9, false},
-    {"TYPE", 5, false},    {"CLS", 4, false},   {"PHASE", 9, false},
-    {"H", 2, false},       {"RC", 10, false},
+    {"JOBNAME", 9, false},  {"JOBID", 9, false},   {"OWNER", 9, false},
+    {"TYPE", 5, false},     {"CLS", 5, false},     {"PRTY", 4, true},
+    {"PHASE", 9, false},    {"H", 2, false},       {"RC", 9, false},
+    {"SYS", 7, false},      {"STARTED", 15, false},{"SPOOL%", 8, true},
 };
 
 static const tui_col sdd_cols[] = {
@@ -3579,14 +3580,37 @@ static void sj_cell(void *ctx, int row, int col, char *buf, size_t len) {
         (void)snprintf(buf, len, "%s", j->cls);
         break;
     case 5:
-        (void)snprintf(buf, len, "%s", j->phase);
+        (void)snprintf(buf, len, "%u", j->prio);
         break;
     case 6:
+        (void)snprintf(buf, len, "%s", j->phase);
+        break;
+    case 7:
         (void)snprintf(buf, len, "%s",
                        j->dup_held ? "D" : (j->held ? "H" : ""));
         break;
-    case 7:
+    case 8:
         (void)snprintf(buf, len, "%s", j->rc);
+        break;
+    case 9:
+        (void)snprintf(buf, len, "%s",
+                       j->sys[0] != '\0' ? j->sys
+                                         : (j->mem[0] != '\0' ? j->mem : "-"));
+        break;
+    case 10: {
+        const char *ts = j->start_ts[0] != '\0' ? j->start_ts : j->input_ts;
+
+        if (ts[0] != '\0' && strlen(ts) >= 19)
+            (void)snprintf(buf, len, "%s", ts + 5); /* MM-DD HH:MM:SS */
+        else
+            (void)snprintf(buf, len, "%s", ts[0] != '\0' ? ts : "-");
+        break;
+    }
+    default:
+        (void)snprintf(buf, len, "%s",
+                       j->spool_pct[0] != '\0' && j->spool_pct[0] != '*'
+                           ? j->spool_pct
+                           : "-");
         break;
     }
 }
@@ -3686,23 +3710,49 @@ static void draw_spool(tui *t, app *a, tui_rect r) {
 static void spool_detail(tui *t, const app *a, tui_rect r) {
     if (a->spool_lvl == 0) {
         const jes_job *j = spool_selected_job(a);
-        field f[7];
+        char cls_p[32], sys_m[24], sp_s[32];
+        field f[14];
+        int n = 0;
 
         if (j == nullptr) {
             tui_printf(t, r.x, r.y, r.w, a->have_jjobs ? TUI_META : TUI_BAD,
                        "%s", a->have_jjobs ? "no jobs" : a->jjobs.err);
             return;
         }
-        f[0] = (field){"job", j->name, TUI_ACCENT};
-        f[1] = (field){"jobid", j->jobid, TUI_PLAIN};
-        f[2] = (field){"owner", j->owner, TUI_PLAIN};
-        f[3] = (field){"type", j->type, TUI_PLAIN};
-        f[4] = (field){"phase", j->phase, TUI_PLAIN};
-        f[5] = (field){"held",
-                       j->dup_held ? "dup" : (j->held ? "yes" : "no"),
-                       j->held ? TUI_WARN : TUI_PLAIN};
-        f[6] = (field){"rc", j->rc[0] != '\0' ? j->rc : "-", TUI_PLAIN};
-        draw_fields(t, r, f, 7);
+        (void)snprintf(cls_p, sizeof cls_p, "%s  prty %u  pos %u",
+                       j->cls[0] ? j->cls : "-", j->prio, j->qpos);
+        (void)snprintf(sys_m, sizeof sys_m, "%s / %s",
+                       j->sys[0] ? j->sys : "-", j->mem[0] ? j->mem : "-");
+        if (j->spool_tg >= 0)
+            (void)snprintf(sp_s, sizeof sp_s, "%s%% (%d TGs)",
+                           j->spool_pct[0] ? j->spool_pct : "-", j->spool_tg);
+        else
+            (void)snprintf(sp_s, sizeof sp_s, "%s",
+                           j->spool_pct[0] ? j->spool_pct : "-");
+        f[n++] = (field){"job", j->name, TUI_ACCENT};
+        f[n++] = (field){"jobid", j->jobid, TUI_PLAIN};
+        f[n++] = (field){"owner", j->owner[0] ? j->owner : "-", TUI_PLAIN};
+        if (j->sub_user[0] != '\0')
+            f[n++] = (field){"submitter", j->sub_user, TUI_PLAIN};
+        if (j->prog_name[0] != '\0')
+            f[n++] = (field){"progname", j->prog_name, TUI_META};
+        f[n++] = (field){"type", j->type, TUI_PLAIN};
+        f[n++] = (field){"class", cls_p, TUI_PLAIN};
+        f[n++] = (field){"phase", j->phase, TUI_PLAIN};
+        f[n++] = (field){"held",
+                         j->dup_held ? "dup" : (j->held ? "yes" : "no"),
+                         j->held ? TUI_WARN : TUI_PLAIN};
+        f[n++] = (field){"rc", j->rc[0] != '\0' ? j->rc : "-", TUI_PLAIN};
+        f[n++] = (field){"sys / mem", sys_m, TUI_PLAIN};
+        if (j->input_ts[0] != '\0')
+            f[n++] = (field){"input", j->input_ts, TUI_GOOD};
+        if (j->start_ts[0] != '\0')
+            f[n++] = (field){"started", j->start_ts, TUI_GOOD};
+        if (j->end_ts[0] != '\0')
+            f[n++] = (field){"ended", j->end_ts, TUI_META};
+        if (n < 14)
+            f[n++] = (field){"spool", sp_s, TUI_META};
+        draw_fields(t, r, f, n);
         return;
     }
     if (a->spool_lvl == 1) {
@@ -4435,7 +4485,7 @@ static void draw_detail_modal(tui *t, const app *a) {
                        label);
     else
         (void)snprintf(title, sizeof title, "%s DETAIL", sec_names[a->sec]);
-    body = tui_modal_open(t, t->w - 10 > 74 ? 74 : t->w - 6, 16, title,
+    body = tui_modal_open(t, t->w - 10 > 74 ? 74 : t->w - 6, 19, title,
                           "x=line cmds  ESC/Enter/q=close");
     if (body.w <= 0 || body.h <= 0)
         return;

@@ -84,8 +84,58 @@ static void test_dd_verbose(void) {
     assert(!jes_parse_dd_verbose(buf, 80, &d));
 }
 
+static void test_job_extended(void) {
+    unsigned char tr[276];
+    unsigned char j2[76];
+    jes_job j;
+
+    (void)memset(tr, 0, sizeof tr);
+    put_pad(tr + 4, 8, "MYJOB");
+    put_pad(tr + 12, 8, "JOB00999");
+    put_pad(tr + 28, 8, "A");
+    put_pad(tr + 84, 8, "SKURTZ");
+    put_pad(tr + 100, 8, "CBT");
+    put_pad(tr + 108, 8, "CBT");
+    tr[134] = 14; /* EXEC */
+    tr[135] = 1;  /* not held */
+    tr[136] = 3;  /* JOB */
+    tr[137] = 11; /* STTRPRIO */
+    put_pad(tr + 152, 8, "0.0125");
+    tr[235] = 3; /* STTRSPAC = 3 TGs */
+    /* STTRXTS: 2026-12-04 00:00:00 UTC -> ~0x00E3AD800000 */
+    tr[236] = 0x00;
+    tr[237] = 0xE3;
+    tr[238] = 0xAD;
+    tr[239] = 0x80;
+    put_pad(tr + 248, 8, "SKURTZ");
+    put_pad(tr + 256, 20, "STEPHEN KURTZ");
+
+    assert(jes_parse_job_terse(tr, sizeof tr, &j));
+    assert(j.prio == 11);
+    assert(strcmp(j.mem, "CBT") == 0);
+    assert(strcmp(j.spool_pct, "0.0125") == 0);
+    assert(j.spool_tg == 3);
+    assert(j.start_ts[0] != '\0' && strncmp(j.start_ts, "2026-", 5) == 0);
+    assert(strcmp(j.sub_user, "SKURTZ") == 0);
+    assert(strcmp(j.prog_name, "STEPHEN KURTZ") == 0);
+
+    /* STATJ2TR input start timestamp (2026 day 264, 17:02:47). */
+    (void)memset(j2, 0, sizeof j2);
+    j2[60] = 0x00;
+    j2[61] = 0x5D;
+    j2[62] = 0xA3;
+    j2[63] = 0xA8; /* 6136744 hundredths -> 17:02:47 */
+    j2[64] = 0x01;
+    j2[65] = 0x26;
+    j2[66] = 0x26;
+    j2[67] = 0x4F; /* 2026 day 264 -> 2026-09-21 */
+    jes_parse_job_j2(j2, sizeof j2, &j);
+    assert(strcmp(j.input_ts, "2026-09-21 17:02:47") == 0);
+}
+
 int main(void) {
     test_job_terse();
+    test_job_extended();
     test_dd_verbose();
     (void)puts("test_jes: ok");
     return 0;
