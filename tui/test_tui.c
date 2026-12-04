@@ -240,6 +240,19 @@ static void test_widgets(void) {
     CHECK(cell(&t, 1, 1) == 'q');
     free(t.cur);
     free(t.old);
+
+    /* Foreground modal panel: centered, clamped, border + title + footer. */
+    memset(&t, 0, sizeof t);
+    CHECK(tui_alloc(&t, 40, 14));
+    tui_clear(&t);
+    a = tui_modal_open(&t, 30, 10, "SPOOL", "ESC=close");
+    CHECK(a.w == 26 && a.h == 8);
+    CHECK(cell(&t, a.x - 2, a.y - 1) == '+');
+    CHECK(cell(&t, a.x, a.y - 1) == ' ');
+    CHECK(cell(&t, a.x + 1, a.y - 1) == 'S');
+    CHECK(cell(&t, a.x + 1, a.y + a.h) == 'E');
+    free(t.cur);
+    free(t.old);
 }
 
 typedef struct tick_state {

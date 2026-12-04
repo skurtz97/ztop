@@ -22,15 +22,31 @@ static void put_general(unsigned char *p, const char *job) {
     (void)memcpy(p + 48, job, strlen(job));
 }
 
-/** A text object: the line starts at +9, so the length is 9 + the line. */
+/** A text object: MDBTMSGT starts at +10 (MDBTMBOB = X'A', IEAVM105). */
 static void put_text(unsigned char *p, const char *line) {
     int n = (int)strlen(line);
 
-    p[0] = (unsigned char)((9 + n) >> 8);
-    p[1] = (unsigned char)(9 + n);
+    p[0] = (unsigned char)((10 + n) >> 8);
+    p[1] = (unsigned char)(10 + n);
     p[2] = 0;
     p[3] = 4;
-    (void)memcpy(p + 9, line, (size_t)n);
+    (void)memcpy(p + 10, line, (size_t)n);
+}
+
+struct mlctx {
+    int n;
+    char job[16];
+    char lines[4][64];
+};
+
+static void ml_cb(const char *job, const char *text, void *ctx) {
+    struct mlctx *mc = ctx;
+
+    if (mc->n < 4) {
+        (void)snprintf(mc->job, sizeof mc->job, "%s", job);
+        (void)snprintf(mc->lines[mc->n], sizeof mc->lines[mc->n], "%s", text);
+    }
+    mc->n++;
 }
 
 int main(void) {
@@ -38,20 +54,21 @@ int main(void) {
     char job[16];
     char text[MDB_TEXT_MAX];
 
-    /* Job and line, in the order the service writes them. */
+    /* Job and line, in the order the service writes them; spaces kept,
+     * trailing spaces trimmed. */
     (void)memset(mdb, 0, sizeof mdb);
     put_general(mdb + 12, "JOB1");
-    put_text(mdb + 12 + 56, "IEF403I JOB1 - STARTED");
-    assert(mdb_line((const char *)mdb, 12 + 56 + 9 + 22, job, sizeof job, text,
+    put_text(mdb + 12 + 56, "IEF403I JOB1 - STARTED   ");
+    assert(mdb_line((const char *)mdb, 12 + 56 + 10 + 25, job, sizeof job, text,
                     sizeof text));
     assert(strcmp(job, "JOB1") == 0);
-    assert(strcmp(text, "IEF403I") == 0); /* trimmed at the first blank */
+    assert(strcmp(text, "IEF403I JOB1 - STARTED") == 0);
 
     /* A line of one word keeps the word. */
     (void)memset(mdb, 0, sizeof mdb);
     put_general(mdb + 12, "J2");
     put_text(mdb + 12 + 56, "STARTED");
-    assert(mdb_line((const char *)mdb, 12 + 56 + 9 + 7, job, sizeof job, text,
+    assert(mdb_line((const char *)mdb, 12 + 56 + 10 + 7, job, sizeof job, text,
                     sizeof text));
     assert(strcmp(job, "J2") == 0 && strcmp(text, "STARTED") == 0);
 
@@ -84,6 +101,25 @@ int main(void) {
     mdb[15] = 4;
     assert(
         !mdb_line((const char *)mdb, 32, job, sizeof job, text, sizeof text));
+
+    /* Multi-line WTO: two text objects in one MDB both get emitted. */
+    {
+        struct mlctx mc = {0, "", {"", "", "", ""}};
+        int off = 12;
+
+        (void)memset(mdb, 0, sizeof mdb);
+        put_general(mdb + off, "CONSOLE");
+        off += 56;
+        put_text(mdb + off, "IEE115I 15.41.30 2026.337 ACTIVITY");
+        off += 10 + 34;
+        put_text(mdb + off, "JOBS  M/S  TS USERS");
+        off += 10 + 19;
+        assert(mdb_walk((const char *)mdb, off, ml_cb, &mc) == 2);
+        assert(mc.n == 2);
+        assert(strcmp(mc.job, "CONSOLE") == 0);
+        assert(strcmp(mc.lines[0], "IEE115I 15.41.30 2026.337 ACTIVITY") == 0);
+        assert(strcmp(mc.lines[1], "JOBS  M/S  TS USERS") == 0);
+    }
 
     (void)printf("test_mdb: ok\n");
     return 0;
