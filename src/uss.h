@@ -11,8 +11,9 @@
 #include <stdint.h>
 
 enum {
-    USS_MAX_FS = 64,  /**< mounted file systems kept */
-    USS_MAX_PS = 128, /**< processes kept */
+    USS_MAX_FS = 64,     /**< mounted file systems kept */
+    USS_MAX_PS = 128,    /**< processes kept */
+    USS_MAX_USERS = 128, /**< logged-in USS/SSH users kept */
 };
 
 /** @brief One mounted file system, from w_getmntent() and statvfs(). */
@@ -55,7 +56,24 @@ typedef struct uss_ps_list {
     char err[160];
 } uss_ps_list;
 
+/** @brief One logged-in USS/SSH user from utmpx. */
+typedef struct uss_user {
+    char user[32];
+    char line[32];
+    char host[64];
+    int pid;
+    long login_sec;
+} uss_user;
+
+typedef struct uss_user_list {
+    uss_user user[USS_MAX_USERS];
+    int nuser;
+    bool truncated;
+    char err[160];
+} uss_user_list;
+
 bool uss_fs_read(uss_fs_list *out);
 bool uss_ps_read(uss_ps_list *out);
+bool uss_users_read(uss_user_list *out);
 
 #endif
