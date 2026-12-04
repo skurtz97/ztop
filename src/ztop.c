@@ -3183,7 +3183,13 @@ static void draw_sections(tui *t, app *a, tui_rect r) {
     a->sec_vp.sel = sec_index(a);
     tui_viewport_clamp(&a->sec_vp, n, r.h);
     for (int i = a->sec_vp.top; i < n && i < a->sec_vp.top + r.h; i++) {
-        bool on = a->sec == rows[i].sec && a->pane == 0;
+        bool cur = a->sec == rows[i].sec;
+        bool on = cur && a->pane == 0;
+        tui_style st_code = on ? TUI_TAB_ON : (cur ? TUI_ACCENT : TUI_META);
+        tui_style st_name =
+            on ? TUI_TAB_ON
+               : (cur ? TUI_TAB_ON
+                      : (rows[i].sec == SEC_STORAGE ? TUI_ACCENT : TUI_PLAIN));
         int y = r.y + (i - a->sec_vp.top);
         int x = r.x + rows[i].depth * 2 + 3;
         int w = r.w - rows[i].depth * 2 - 3;
@@ -3193,14 +3199,14 @@ static void draw_sections(tui *t, app *a, tui_rect r) {
             (void)snprintf(code, sizeof code, "%d%c", rows[i].num, rows[i].sub);
         else
             (void)snprintf(code, sizeof code, "%d", rows[i].num);
-        tui_printf(t, r.x + rows[i].depth * 2, y, 3, on ? TUI_TAB_ON : TUI_META,
-                   "%s", code);
+        if (cur)
+            tui_fill(t, r.x, y, r.w, 1, ' ', on ? TUI_TAB_ON : TUI_BAR);
+        tui_printf(t, r.x + rows[i].depth * 2, y, 3, st_code, "%s", code);
         if (rows[i].sec == SEC_STORAGE)
-            tui_printf(t, x, y, w, on ? TUI_TAB_ON : TUI_ACCENT, "%s %s",
+            tui_printf(t, x, y, w, st_name, "%s %s",
                        a->sto_open ? "-" : "+", rows[i].name);
         else
-            tui_printf(t, x, y, w, on ? TUI_TAB_ON : TUI_PLAIN, "%s",
-                       rows[i].name);
+            tui_printf(t, x, y, w, st_name, "%s", rows[i].name);
     }
 }
 
@@ -3800,6 +3806,9 @@ static bool update(tui_app *ui, const tui_msg *m) {
                              : rows[i].sub == (char)m->key;
 
             if (hit) {
+                if (rows[i].sec == SEC_STORAGE && a->sec == SEC_STORAGE)
+                    a->sto_open = !a->sto_open;
+                a->spool_lvl = 0;
                 set_sec(a, rows[i].sec);
                 a->sec_vp.sel = i;
                 if (rows[i].sec != SEC_STORAGE)

@@ -685,6 +685,46 @@ static int decode(tui *t) {
     case 'Z':
         k = TUI_KEY_BACKTAB;
         break;
+    case 'p':
+        if (b[1] == 'O')
+            k = '0';
+        break;
+    case 'q':
+        if (b[1] == 'O')
+            k = '1';
+        break;
+    case 'r':
+        if (b[1] == 'O')
+            k = '2';
+        break;
+    case 's':
+        if (b[1] == 'O')
+            k = '3';
+        break;
+    case 't':
+        if (b[1] == 'O')
+            k = '4';
+        break;
+    case 'u':
+        if (b[1] == 'O')
+            k = '5';
+        break;
+    case 'v':
+        if (b[1] == 'O')
+            k = '6';
+        break;
+    case 'w':
+        if (b[1] == 'O')
+            k = '7';
+        break;
+    case 'x':
+        if (b[1] == 'O')
+            k = '8';
+        break;
+    case 'y':
+        if (b[1] == 'O')
+            k = '9';
+        break;
     default:
         break;
     }
