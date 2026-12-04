@@ -1523,47 +1523,88 @@ void tui_keymap_footer(tui *t, int x, int y, int maxw, const tui_binding *km,
     }
 }
 
-void tui_keymap_help(tui *t, const tui_binding *km, int n, const char *title) {
-    int w = t->w < 68 ? t->w - 2 : 66;
-    int h = t->h < 20 ? t->h - 2 : 18;
-    int x = (t->w - w) / 2;
-    int y = (t->h - h) / 2;
+static int help_layout_rows(const tui_binding *km, int n, int tab, int body_w) {
     const char *group = nullptr;
-    int row = y + 2;
-    int col_x = x + 2;
+    int row = 0;
+    int col_x = 0;
 
-    if (x < 0)
-        x = 0;
-    if (y < 0)
-        y = 0;
-    tui_fill(t, x, y, w, h, ' ', TUI_PLAIN);
-    tui_box_frame(t, x, y, w, h, TUI_ACCENT, title, TUI_ACCENT);
-    for (int i = 0; i < n && row < y + h - 2; i++) {
+    for (int i = 0; i < n; i++) {
         int kl, ll, need;
 
+        if (tab >= 0 && (km[i].tabs & (1u << (unsigned)tab)) == 0)
+            continue;
         if (group == nullptr || strcmp(group, km[i].group) != 0) {
             if (group != nullptr)
                 row += 2;
-            if (row >= y + h - 2)
-                break;
             group = km[i].group;
-            tui_printf(t, x + 2, row++, w - 4, TUI_LABEL, "%s", group);
-            col_x = x + 2;
+            row++;
+            col_x = 0;
         }
         kl = (int)strlen(km[i].key);
         ll = (int)strlen(km[i].label);
         need = kl + ll + 4;
-        if (col_x + need > x + w - 2) {
+        if (col_x > 0 && col_x + need > body_w) {
             row++;
-            col_x = x + 2;
-            if (row >= y + h - 2)
-                break;
+            col_x = 0;
         }
-        tui_printf(t, col_x, row, kl, TUI_KEYCAP, "%s", km[i].key);
-        tui_printf(t, col_x + kl + 1, row, ll, TUI_META, "%s", km[i].label);
         col_x += need;
     }
-    tui_printf(t, x + 2, y + h - 2, w - 4, TUI_META, "press ? or ESC to close");
+    return group != nullptr ? row + 1 : 1;
+}
+
+void tui_keymap_help_tab(tui *t, const tui_binding *km, int n, int tab,
+                         const char *title) {
+    int w = t->w < 70 ? t->w - 2 : 68;
+    int body_w = w > 6 ? w - 4 : 2;
+    int rows = help_layout_rows(km, n, tab, body_w);
+    int h = rows + 4;
+    tui_rect body;
+    const char *group = nullptr;
+    int row = 0;
+    int col_x = 0;
+
+    if (h < 8)
+        h = 8;
+    body = tui_modal_open(t, w, h, title, "press ? / H / ESC to close");
+    if (body.w <= 0 || body.h <= 0)
+        return;
+    for (int i = 0; i < n && row < body.h; i++) {
+        int kl, ll, need;
+
+        if (tab >= 0 && (km[i].tabs & (1u << (unsigned)tab)) == 0)
+            continue;
+        if (group == nullptr || strcmp(group, km[i].group) != 0) {
+            if (group != nullptr)
+                row += 2;
+            if (row >= body.h)
+                break;
+            group = km[i].group;
+            tui_printf(t, body.x, body.y + row, body.w, TUI_LABEL, " %s ",
+                       group);
+            row++;
+            col_x = 0;
+            if (row >= body.h)
+                break;
+        }
+        kl = (int)strlen(km[i].key);
+        ll = (int)strlen(km[i].label);
+        need = kl + ll + 4;
+        if (col_x > 0 && col_x + need > body.w) {
+            row++;
+            col_x = 0;
+            if (row >= body.h)
+                break;
+        }
+        tui_printf(t, body.x + col_x, body.y + row, kl, TUI_KEYCAP, "%s",
+                   km[i].key);
+        tui_printf(t, body.x + col_x + kl + 1, body.y + row, ll, TUI_PLAIN,
+                   "%s", km[i].label);
+        col_x += need;
+    }
+}
+
+void tui_keymap_help(tui *t, const tui_binding *km, int n, const char *title) {
+    tui_keymap_help_tab(t, km, n, -1, title);
 }
 
 void tui_sparkline(tui *t, int x, int y, const unsigned char *vals, int n,

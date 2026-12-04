@@ -312,8 +312,12 @@ typedef struct tui_binding {
 void tui_keymap_footer(tui *t, int x, int y, int maxw, const tui_binding *km,
                        int n, int tab);
 
-/** @brief Draw the grouped help overlay from @p km. */
+/** @brief Draw the grouped help overlay from @p km (all tabs). */
 void tui_keymap_help(tui *t, const tui_binding *km, int n, const char *title);
+
+/** @brief Draw the grouped help overlay filtered to @p tab (-1 = all tabs). */
+void tui_keymap_help_tab(tui *t, const tui_binding *km, int n, int tab,
+                         const char *title);
 
 /** @brief A sparkline of @p n samples, each 0-100, on row @p y. */
 enum { TUI_SPARK_LEN = 9 }; /* " .:-=+*#%" */

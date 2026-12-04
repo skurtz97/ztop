@@ -390,6 +390,34 @@ static void test_opts_and_inline(void) {
     CHECK(t.inline_cy == 2);
     free(t.cur);
     free(t.old);
+
+    /* Context-filtered help overlay only renders bindings for the active tab. */
+    {
+        static const tui_binding km[] = {
+            {"a", "alpha", "g1", 1u << 0, false},
+            {"b", "bravo", "g1", 1u << 1, false},
+        };
+        bool saw_alpha = false, saw_bravo = false;
+
+        memset(&t, 0, sizeof t);
+        CHECK(tui_alloc(&t, 60, 16));
+        tui_clear(&t);
+        tui_keymap_help_tab(&t, km, 2, 0, "KEYS: TAB0");
+        for (int y = 0; y < t.h; y++) {
+            char line[64];
+
+            for (int x = 0; x < t.w && x < 63; x++)
+                line[x] = (char)cell(&t, x, y);
+            line[t.w < 63 ? t.w : 63] = '\0';
+            if (strstr(line, "alpha") != nullptr)
+                saw_alpha = true;
+            if (strstr(line, "bravo") != nullptr)
+                saw_bravo = true;
+        }
+        CHECK(saw_alpha && !saw_bravo);
+        free(t.cur);
+        free(t.old);
+    }
 }
 
 int main(void) {
