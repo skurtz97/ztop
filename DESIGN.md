@@ -208,43 +208,47 @@ minimal files settled it -- identical bytes, `.s` assembled and `.S`
 failed with `ASMA141E Bad character in operation code` -- so the rule in
 the Makefile is a second rule for this one file, with no preprocessor.
 
-Opening the console is opt-in (`ztop -c`), because the failure mode is
-not a return code.  On CBT, without APF, the first `MODESET MODE=SUP`
-ended the task: `CEE3250C The system or user abend S047 R=NULL was
-issued. From entry point log_start`.  A program that cannot enter
-supervisor state does not get told so politely, so ztop does not try
-unless asked; without `-c` the LOG view says `console off: ztop -c after
-make auth`.  `make auth` runs `extattr +ap ./ztop`, which marks the
-file; the library it sits in still has to be in the APF list, which is
-an operator or system programmer action, and the user needs READ on
-`MVS.MCSOPER.ZTOP`.
+Opening the console checks APF authorization first with `TESTAUTH FCTN=1`
+(SA23-1375) before issuing `MODESET MODE=SUP`, so an unauthorized run
+(missing `extattr +a`, or executed from a `NOSETUID` filesystem such as
+`$HOME`) returns `rc 12 / rsn 4` and displays a status message in the
+CONSOLE view instead of abending with `S047`.  `make auth` runs
+`extattr +ap ./ztop`, and `make install` installs to
+`$(DESTDIR)$(PREFIX)/sbin/ztop` (default `/usr/local/sbin/ztop`, a
+`SETUID`-enabled zFS on CBT) with `extattr +ap`; the user also needs
+`READ` on `MVS.MCSOPER.<consname>`.  All `MCSOPER`, `MCSOPMSG`, and
+`MGCRE` execute-form parameter lists (`MF=(E,(R10),COMPLETE)`) live in
+`zmcs_req.plist` below 2 GB inside `struct zarena` so the read-only
+XPLINK CSECT is never written to.
 
-The console is a log, not a command line: no `OPERPARM` area is passed,
-so it takes the session defaults (authority INFO, message level ALL,
-scope *ALL), which is what reading wants.  Issuing commands is `MGCRE`,
-which also needs OPERCMDS -- a different feature, not a switch.
+Issuing MVS/JES2 operator commands uses `MGCRE` (SA23-1374 ch. 11) via
+`ZMCS_CMD` (`op = 3` in `src/zmcs.s`), passing the active 4-byte EMCS
+console ID by value in `R6` so command responses route straight back to
+the CONSOLE view.  On CBT (2026-12-03), `/usr/local/sbin/ztop` opened
+the EMCS console, issued `:/D T` via `MGCRE`, received `IEE136I` in the
+CONSOLE ring, and deactivated cleanly on exit.
 
-A message lives in the console's data space, so the stub copies it out
-while still in supervisor state: the copy length is the MDB's own
-`MDBLEN` clipped to the caller's buffer (4096 bytes in the model), and
-the C side then walks the object chain with every length checked against
-the copy -- the bytes come from another address space.  The text object
-(type 4) carries the line at +9, the general object (type 1) the job
-name at +48 (IEAVM105).
+## JES2 spool and job controls
 
-Nothing allocates.  The ring is `LOG_LINES 256` lines of `LOG_COLS 200`
-inside the model, so 51 KB of a static struct; a full ring overwrites
-its oldest line and the footer says `oldest dropped`.  `MCSOPMSG` is
-called at most 200 times per tick, which bounds a burst, and in the
-steady state once -- the single call that returns RC 8 ("nothing
-queued").  The console stays open when another view is on screen, so the
-queue does not build up behind it, and it is closed on quit and after
-`tui_run` returns, so a signal that ends the loop still deactivates it.
+The `SPOOL` view (`8` / `:spool` / `:st`) uses documented problem-state
+MVS interfaces through a single AMODE 31 trampoline (`src/zssi.s`), with
+all 31-bit control blocks held in `struct zarena` (`make leakcheck`
+remains flat at 19 gets, 0 frees, 1061088 bytes across all 7 modes):
 
-Unverified, and the reason the tab says so little: with APF in place and
-MVS.MCSOPER.ZTOP granted, not one message has been read yet.  The
-activate and get-msg paths have assembled, linked and aborted at
-MODESET; nothing beyond that has run.
+- **Job queue and spool DDs**: SSI 80 Extended Status (`IAZSSST`,
+  `STATTERS` for jobs and `STATDLST` for a job's spool datasets), always
+  followed by `STATMEM` so JES2 frees its storage.
+- **Spool file browser**: SVC 99 (`DYNALLOC`) SPOOL Data Set Browse
+  (`DALDSNAM`, `DALSTATS=SHR`, `DALUASSR`/`DALBRTKN`, `DALRTDDN`) +
+  `fopen("//DD:...")` + `DUNDDNAM` unallocate.
+- **Hold, release, cancel, purge**: directed SSI 85 Job Modify
+  (`IAZSSJM`: `SSJMHOLD`, `SSJMRLS`, `SSJMCANC`, `SSJMPRG`) to `JES2`
+  with immediate `SSJMRSTG` storage cleanup, gated by `[y/N]`
+  confirmation and enforced by RACF `JESJOBS`.
+
+Verified live on CBT (2026-12-03): `SPOOL` lists JES2 jobs, drills into
+job DDs (`JESMSGLG`, `JESJCL`, `JESYSMSG`), and browses spool file lines
+without APF.
 
 ## The terminal
 
@@ -268,7 +272,12 @@ a tick message and a return value saying "redraw" are enough here, and a
 storage report and compares the heaps against each other rather than
 against their own free counts: LE's own storage is never freed, so the
 sensitive comparison is that mode A ends with the same heap as mode B.
-All modes currently end at 12 gets, 0 frees and 17776 bytes in use.
+All modes currently end at 19 gets, 0 frees and 1053944 bytes in use:
+one 1 MB `__malloc31` arena, taken in `main` before any mode runs and
+never freed, plus LE's own 12 gets.  The arena is what VSMLIST can
+address (see the 64-bit note below); it is taken for every mode, not
+only the ones that call the service, so the comparison stays "mode A
+equals mode B" rather than "mode A is allowed a bigger heap".
 
 The buffer keeps one screen of cells and one of what is already on the
 glass, and writes only the runs that differ, with one style change per

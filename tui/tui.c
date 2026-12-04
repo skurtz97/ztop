@@ -15,6 +15,7 @@
 #include <sys/select.h>
 #include <time.h>
 #include <unistd.h>
+#include "tui.h"
 
 #ifdef __MVS__
 #define ESCS "\x27"    /* EBCDIC ESC; the tty converts it to 0x1b */
@@ -140,7 +141,9 @@ static bool cpr_size(int in, int outfd, int *w, int *h) {
     wr(outfd, ESCS "[6n", sizeof ESCS "[6n" - 1);
     for (int rounds = 0; rounds < 30 && !got; rounds++) {
         fd_set f;
-        struct timeval tv = {0, 10000};
+        /* Designated initializers: z/OS keeps a pad between tv_sec and
+         * tv_usec, so positional order is not the field order. */
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 10000};
 
         FD_ZERO(&f);
         FD_SET(in, &f);
@@ -1148,7 +1151,12 @@ bool tui_input_key(tui_input *in, int key) {
         in->buf[in->len] = '\0';
         return true;
     }
-    if (key == 8 || key == 127) {
+    /* ASCII BS (8) / DEL (127), and EBCDIC DEL (0x07) / BS (0x16) on z/OS. */
+    if (key == '\b' || key == 127
+#ifdef __MVS__
+        || key == 8 || key == 0x07
+#endif
+    ) {
         if (in->pos > 0) {
             memmove(in->buf + in->pos - 1, in->buf + in->pos,
                     (size_t)(in->len - in->pos));
@@ -1283,6 +1291,27 @@ void tui_sparkline(tui *t, int x, int y, const unsigned char *vals, int n,
 
         tui_put(t, x + i, y, c, 1, st);
     }
+}
+
+tui_rect tui_modal_open(tui *t, int w, int h, const char *title,
+                        const char *footer) {
+    int maxw = t->w - 2;
+    int maxh = t->h - 4;
+    int bw, bh, x, y;
+
+    if (maxw < 12 || maxh < 5)
+        return (tui_rect){0, 0, 0, 0};
+    bw = w < 12 ? 12 : (w > maxw ? maxw : w);
+    bh = h < 5 ? 5 : (h > maxh ? maxh : h);
+    x = (t->w - bw) / 2;
+    y = 1 + (t->h - 2 - bh) / 2;
+    if (y < 1)
+        y = 1;
+    tui_fill(t, x, y, bw, bh, ' ', TUI_PLAIN);
+    tui_box_frame(t, x, y, bw, bh, TUI_ACCENT, title, TUI_ACCENT);
+    if (footer != nullptr && footer[0] != '\0' && bw > 6)
+        tui_printf(t, x + 2, y + bh - 1, bw - 4, TUI_META, " %s ", footer);
+    return (tui_rect){x + 2, y + 1, bw - 4, bh - 2};
 }
 
 void tui_statusbar(tui *t, const char *left, const char *right) {

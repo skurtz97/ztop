@@ -274,6 +274,13 @@ bool tui_input_key(tui_input *in, int key);
 /** A percentage bar, 0-100 or -1 for "no total". */
 void tui_progress(tui *t, int x, int y, int width, int pct);
 
+/** @brief Draw a centered foreground modal panel and return its inner body
+ *  rectangle.  Clamps @p w and @p h to the screen with a 1-cell margin,
+ *  clears the interior, draws an accented border with @p title on the top
+ *  edge and an optional @p footer hint on the bottom edge. */
+tui_rect tui_modal_open(tui *t, int w, int h, const char *title,
+                        const char *footer);
+
 /** Fill the bottom row with a help line, left and right halves. */
 void tui_statusbar(tui *t, const char *left, const char *right);
 
