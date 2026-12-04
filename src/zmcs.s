@@ -253,11 +253,11 @@ BACK     DS    0H
          BR    R14
 *
 * Constants (read-only).
-* OPERP: MCSOPPRM (IEZVG111, 68 bytes = X'44', iead300_v3r2 Table 607).
+* OPERP: MCSOPPRM (IEZVG111, 68 bytes = X'44', iead300 Table 607).
 * Requests ROUTCODE=ALL, MLEVEL=ALL, MSCOPE=*ALL, HARDCOPY (MCSOHDCY),
-* AUTO=YES, INTIDS=YES, UNKNIDS=YES, MONITOR=(JOBNAMES,SESS) so the full
-* real system log (hardcopy message set) streams through EMCS; MCSOVRDY
-* applies these attributes while MCSOBYPN preserves RACF MVS.MCSOPER.*.
+* AUTO=YES, INTIDS=YES, UNKNIDS=YES, MONITOR=(JOBNAMES,SESS) so full
+* real system log streams through EMCS; MCSOVRDY applies these while
+* MCSOBYPN preserves RACF MVS.MCSOPER.* checks.
 OPERP    DS    0F
          DC    H'4'                +0  MCSOSTOR: 4 MB data space
          DC    X'4000'             +2  MCSOAUTH: MCSOAALL
