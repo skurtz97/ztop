@@ -45,6 +45,7 @@ make auth       # extattr +ap ./ztop (APF + program control)
 make install    # install to $(DESTDIR)$(PREFIX)/sbin/ztop with extattr +ap
 make check      # storage, system and jobs
 make leakcheck  # every mode under the LE storage and heap checks
+make listing    # Open XL 2.2 formatted listings in build/listing/
 ```
 
 `PREFIX` defaults to `/usr/local`, so `make install` installs to

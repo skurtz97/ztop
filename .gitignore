@@ -7,6 +7,7 @@ tui/test_tui
 tui/demo
 CEEDUMP.*
 *.lst
+build/
 compile_commands.json
 tests/test_sys
 
