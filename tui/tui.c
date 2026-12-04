@@ -15,7 +15,6 @@
 #include <sys/select.h>
 #include <time.h>
 #include <unistd.h>
-#include "tui.h"
 
 #ifdef __MVS__
 #define ESCS "\x27"    /* EBCDIC ESC; the tty converts it to 0x1b */
@@ -619,12 +618,24 @@ static int decode(tui *t) {
     if (b[0] != ESC_CHAR) {
         int k = b[0];
         shift_in(t, 1);
-        return k == '\t' ? TUI_KEY_TAB : k;
+        if (k == '\t')
+            return TUI_KEY_TAB;
+        if (k == '\b' ||
+            (t->open && t->orig.c_cc[VERASE] != 0 &&
+             (unsigned char)k == t->orig.c_cc[VERASE])
+#ifdef __MVS__
+            || k == 0x07 || k == 0x08 || k == 0x16
+#else
+            || k == 127 || k == 8
+#endif
+        )
+            return TUI_KEY_BS;
+        return k;
     }
     if (t->inlen < 2)
         return TUI_KEY_NONE;
-    /* SS3: application cursor keys and F1-F4.  The final byte is the key;
-     * an F-key is consumed rather than mistaken for ESC followed by text. */
+    /* SS3: application cursor keys, keypad digits, and F1-F4.  The final byte
+     * is the key; an F-key is consumed rather than mistaken for ESC + text. */
     if (b[1] == 'O') {
         int k = TUI_KEY_NONE;
 
@@ -648,6 +659,36 @@ static int decode(tui *t) {
             break;
         case 'F':
             k = TUI_KEY_END;
+            break;
+        case 'p':
+            k = '0';
+            break;
+        case 'q':
+            k = '1';
+            break;
+        case 'r':
+            k = '2';
+            break;
+        case 's':
+            k = '3';
+            break;
+        case 't':
+            k = '4';
+            break;
+        case 'u':
+            k = '5';
+            break;
+        case 'v':
+            k = '6';
+            break;
+        case 'w':
+            k = '7';
+            break;
+        case 'x':
+            k = '8';
+            break;
+        case 'y':
+            k = '9';
             break;
         default:
             break;
@@ -684,46 +725,6 @@ static int decode(tui *t) {
         break;
     case 'Z':
         k = TUI_KEY_BACKTAB;
-        break;
-    case 'p':
-        if (b[1] == 'O')
-            k = '0';
-        break;
-    case 'q':
-        if (b[1] == 'O')
-            k = '1';
-        break;
-    case 'r':
-        if (b[1] == 'O')
-            k = '2';
-        break;
-    case 's':
-        if (b[1] == 'O')
-            k = '3';
-        break;
-    case 't':
-        if (b[1] == 'O')
-            k = '4';
-        break;
-    case 'u':
-        if (b[1] == 'O')
-            k = '5';
-        break;
-    case 'v':
-        if (b[1] == 'O')
-            k = '6';
-        break;
-    case 'w':
-        if (b[1] == 'O')
-            k = '7';
-        break;
-    case 'x':
-        if (b[1] == 'O')
-            k = '8';
-        break;
-    case 'y':
-        if (b[1] == 'O')
-            k = '9';
         break;
     default:
         break;
@@ -1100,10 +1101,18 @@ void tui_table_draw(tui *t, tui_rect r, const tui_table *tb, int rows,
             tui_style fs = st;
 
             fs.bg = TUI_SEL_BG;
+            fs.attr = (unsigned char)(fs.attr | TUI_BOLD);
+            if (fs.fg == TUI_PLAIN.fg || fs.fg == TUI_META.fg)
+                fs.fg = 255;
             tui_fill(t, r.x, y, bodyw, 1, ' ', fs);
             st = fs;
         } else {
-            tui_fill(t, r.x, y, bodyw, 1, ' ', TUI_PLAIN);
+            tui_style zs = st;
+
+            if ((row & 1) != 0 && zs.bg == TUI_COLOR_DEFAULT)
+                zs.bg = TUI_ZEBRA_BG;
+            tui_fill(t, r.x, y, bodyw, 1, ' ', zs);
+            st = zs;
         }
         for (int c = 0; c < tb->ncols && x < r.x + bodyw; c++) {
             int w = tb->cols[c].width;
@@ -1178,6 +1187,24 @@ void tui_input_draw(tui *t, tui_rect r, const tui_input *in, tui_style st) {
 bool tui_input_key(tui_input *in, int key) {
     if (!in->focus)
         return false;
+    /* Handle Backspace before isprint() so control/erase bytes are never
+     * mistaken for characters on either ASCII or EBCDIC hosts. */
+    if (key == TUI_KEY_BS || key == '\b'
+#ifdef __MVS__
+        || key == 0x07 || key == 0x08
+#else
+        || key == 127
+#endif
+    ) {
+        if (in->pos > 0) {
+            memmove(in->buf + in->pos - 1, in->buf + in->pos,
+                    (size_t)(in->len - in->pos));
+            in->pos--;
+            in->len--;
+            in->buf[in->len] = '\0';
+        }
+        return true;
+    }
     /* isprint, not an ASCII range: an EBCDIC letter is above 127.  A key
      * code is above 255, and its low byte could be printable. */
     if (key >= 0 && key < 256 && isprint((unsigned char)key)) {
@@ -1189,21 +1216,6 @@ bool tui_input_key(tui_input *in, int key) {
         in->len++;
         in->pos++;
         in->buf[in->len] = '\0';
-        return true;
-    }
-    /* ASCII BS (8) / DEL (127), and EBCDIC DEL (0x07) / BS (0x16) on z/OS. */
-    if (key == '\b' || key == 127
-#ifdef __MVS__
-        || key == 8 || key == 0x07
-#endif
-    ) {
-        if (in->pos > 0) {
-            memmove(in->buf + in->pos - 1, in->buf + in->pos,
-                    (size_t)(in->len - in->pos));
-            in->pos--;
-            in->len--;
-            in->buf[in->len] = '\0';
-        }
         return true;
     }
     if (key == TUI_KEY_DEL) {
@@ -1359,9 +1371,40 @@ void tui_statusbar(tui *t, const char *left, const char *right) {
 
     tui_fill(t, 0, y, t->w, 1, ' ', TUI_BAR);
     if (left != nullptr)
-        tui_printf(t, 1, y, t->w - 2, TUI_PLAIN, "%s", left);
+        tui_printf(t, 1, y, t->w - 2, TUI_BAR, "%s", left);
     if (right != nullptr) {
         int n = (int)strlen(right);
-        tui_printf(t, t->w - 1 - n, y, n, TUI_PLAIN, "%s", right);
+        tui_printf(t, t->w - 1 - n, y, n, TUI_BAR, "%s", right);
+    }
+}
+
+/* Render "[key]Label" segments with keycap pills on a TUI_BAR surface. */
+void tui_action_bar(tui *t, int x, int y, int w, const char *spec) {
+    int cx = x;
+    int end = x + w;
+    const char *p = spec;
+
+    if (w <= 0 || spec == nullptr)
+        return;
+    tui_fill(t, x, y, w, 1, ' ', TUI_BAR);
+    while (*p != '\0' && cx < end) {
+        if (*p == '[') {
+            const char *q = strchr(p + 1, ']');
+
+            if (q != nullptr && q > p + 1) {
+                int klen = (int)(q - (p + 1));
+
+                if (cx < end)
+                    tui_put(t, cx++, y, " ", 1, TUI_KEYCAP);
+                for (int i = 0; i < klen && cx < end; i++)
+                    tui_put(t, cx++, y, p + 1 + i, 1, TUI_KEYCAP);
+                if (cx < end)
+                    tui_put(t, cx++, y, " ", 1, TUI_KEYCAP);
+                p = q + 1;
+                continue;
+            }
+        }
+        tui_put(t, cx++, y, p, 1, TUI_BAR);
+        p++;
     }
 }
