@@ -11,9 +11,10 @@
 #ifndef ZTOP_SYS_H
 #define ZTOP_SYS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
-enum { ZJOB_MAX = 512 };
+enum { ZJOB_MAX = 512, ZSUBSYS_MAX = 128 };
 
 /** @brief One address space. */
 typedef struct zjob {
@@ -84,5 +85,30 @@ typedef struct zpage {
  * @return false when this is not z/OS or there is no ASMVT.
  */
 bool zpage_read(zpage *p);
+
+/** @brief One MVS subsystem from the SSCVT (SSCT) chain (iead400 Table 348). */
+typedef struct zsubsys {
+    char name[5];      /**< SSCTSNAM, 4-char subsystem name */
+    uint32_t ssct;     /**< 31-bit address of this SSCT */
+    uint32_t ssvt;     /**< SSCTSSVT: non-zero when active */
+    uint32_t sscx;     /**< SSCTSCTX: non-zero when dynamic */
+    unsigned char ssid;/**< SSCTSSID: 2=JES2, 3=JES3, 0=other */
+    unsigned char flg1;/**< SSCTFLG1: 0x40=UPSS, 0x20=ARDR, 0x10=LDEL */
+    bool primary;      /**< matches JESCT JESPJESN */
+} zsubsys;
+
+typedef struct zsubsys_list {
+    zsubsys sub[ZSUBSYS_MAX];
+    int nsub;
+    char primary[5];
+    bool truncated;
+} zsubsys_list;
+
+/** @brief Parse one 36-byte SSCT block (unit-tested on Linux). */
+bool zsubsys_parse(const unsigned char *ssct_bytes, size_t len, uint32_t addr,
+                   const char *primary, zsubsys *out);
+
+/** @brief Walk CVT -> JESCT -> SSCT chain in problem state (z/OS only). */
+bool zsubsys_read(zsubsys_list *out);
 
 #endif

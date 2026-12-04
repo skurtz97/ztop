@@ -9,12 +9,12 @@
  */
 #include "sys.h"
 
+#include <string.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
 #ifdef __MVS__
 #include <stdint.h>
-#include <string.h>
 
 /** @brief Read a big-endian halfword from an absolute address. */
 static uint32_t rd32(uintptr_t a) {
@@ -180,6 +180,74 @@ bool zpage_read(zpage *p) {
     return true;
 #else
     (void)p;
+    return false;
+#endif
+}
+
+static uint32_t be32_at(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* Parse one 36-byte SSCT (iead400_v3r2 Table 348). */
+bool zsubsys_parse(const unsigned char *ssct_bytes, size_t len, uint32_t addr,
+                   const char *primary, zsubsys *out) {
+    size_t n = 4;
+
+    if (ssct_bytes == nullptr || out == nullptr || len < 36)
+        return false;
+    if (memcmp(ssct_bytes, "SSCT", 4) != 0)
+        return false;
+    *out = (zsubsys){};
+    (void)memcpy(out->name, ssct_bytes + 8, 4);
+    out->name[4] = '\0';
+    while (n > 0 && out->name[n - 1] == ' ')
+        out->name[--n] = '\0';
+    if (out->name[0] == '\0')
+        return false;
+    out->ssct = addr;
+    out->flg1 = ssct_bytes[12];
+    out->ssid = ssct_bytes[13];
+    out->ssvt = be32_at(ssct_bytes + 16) & 0x7FFFFFFFu;
+    out->sscx = be32_at(ssct_bytes + 32) & 0x7FFFFFFFu;
+    out->primary = (bool)(primary != nullptr && primary[0] != '\0' &&
+                          strcmp(out->name, primary) == 0);
+    return true;
+}
+
+bool zsubsys_read(zsubsys_list *out) {
+#ifdef __MVS__
+    uintptr_t cvt, jesct, cur;
+    int guard = 0;
+
+    *out = (zsubsys_list){};
+    cvt = ptr31(rd32(0x10));
+    if (cvt == 0)
+        return false;
+    jesct = ptr31(rd32(cvt + 0x128)); /* CVTJESCT (iead100) */
+    if (jesct == 0)
+        return false;
+    ebcdic(out->primary, sizeof out->primary, (const void *)(jesct + 0x1C), 4);
+    cur = ptr31(rd32(jesct + 0x18)); /* JESSSCT (iead300) */
+    while (cur != 0 && guard++ < 512) {
+        unsigned char raw[36];
+
+        (void)memcpy(raw, (const void *)cur, sizeof raw);
+        if (memcmp(raw, "SSCT", 4) != 0)
+            break;
+        if (out->nsub < ZSUBSYS_MAX) {
+            if (zsubsys_parse(raw, sizeof raw, (uint32_t)cur, out->primary,
+                              &out->sub[out->nsub]))
+                out->nsub++;
+        } else {
+            out->truncated = true;
+        }
+        cur = ptr31(be32_at(raw + 4)); /* SSCTSCTA */
+    }
+    return true;
+#else
+    if (out != nullptr)
+        *out = (zsubsys_list){};
     return false;
 #endif
 }
