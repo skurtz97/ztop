@@ -14,7 +14,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { ZJOB_MAX = 512, ZSUBSYS_MAX = 128 };
+enum {
+    ZJOB_MAX = 512,
+    ZSUBSYS_MAX = 128,
+    ZLNKLST_MAX = 256,
+    ZSYM_MAX = 256,
+    ZAPF_MAX = 512,
+};
 
 /** @brief One address space. */
 typedef struct zjob {
@@ -110,5 +116,45 @@ bool zsubsys_parse(const unsigned char *ssct_bytes, size_t len, uint32_t addr,
 
 /** @brief Walk CVT -> JESCT -> SSCT chain in problem state (z/OS only). */
 bool zsubsys_read(zsubsys_list *out);
+
+/** @brief Active LNKLST datasets from CVT+0x4DC (CVTLLTA -> LLT). */
+typedef struct zlnklst {
+    char dsn[ZLNKLST_MAX][45];
+    int ndsn;
+    bool truncated;
+} zlnklst;
+
+bool zlnklst_parse(const unsigned char *llt, size_t len, zlnklst *out);
+bool zlnklst_read(zlnklst *out);
+
+/** @brief Static system symbols from CVT+0x8C (ECVT) -> ECVT+0x128 (SYMBT). */
+typedef struct zsym {
+    char name[20];
+    char value[48];
+} zsym;
+
+typedef struct zsym_list {
+    zsym sym[ZSYM_MAX];
+    int nsym;
+    bool truncated;
+} zsym_list;
+
+bool zsym_parse(const unsigned char *tbl, size_t len, zsym_list *out);
+bool zsym_read(zsym_list *out);
+
+/** @brief APF-authorized datasets from CSVAPF REQUEST=LIST (APFHDR/APFE). */
+typedef struct zapf_entry {
+    char dsn[45];
+    char vol[7];
+    bool sms;
+} zapf_entry;
+
+typedef struct zapf_list {
+    zapf_entry entry[ZAPF_MAX];
+    int nentry;
+    bool truncated;
+} zapf_list;
+
+bool zapf_parse(const unsigned char *ans, size_t len, zapf_list *out);
 
 #endif
