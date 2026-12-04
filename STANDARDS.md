@@ -123,10 +123,9 @@ Formatting is strictly enforced via `.clang-format` based on LLVM style:
 
 ### 3.3 Documentation Standards
 * Header comments: Every file must begin with a description of its responsibility, system assumptions, and MVS interfaces.
-* Doxygen markup:
-  * Every function, type, global variable, and public macro must have a `/** @brief ... */` block at its point of definition.
-  * Struct members and enum values must have inline Doxygen comments `/**< ... */`.
-  * Header prototypes do not duplicate docblocks present at the function definition.
+* Doxygen markup is for interfaces: every function and every type gets a `/** @brief ... */` block at its point of definition. Header prototypes do not duplicate docblocks present at the definition.
+* Do not document what the code already says: a variable, struct member, enum value or macro whose name and type explain it gets no comment, or a one-line `/* ... */` only for the unit, invariant or meaning the declaration cannot show.
+* Keep the comments that carry information: MVS control-block names, offsets and bit layouts, enum-to-syntax mappings, and unusual invariants or caveats.
 * Focus on Intent: Comments must explain *why* an operation is performed, which MVS control blocks are affected, or why specific error handling is in place, rather than restating the C syntax.
 
 ## 4. Memory Safety and Allocation Model
