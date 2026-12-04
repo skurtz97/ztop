@@ -56,32 +56,29 @@ enum tui_attr : unsigned char {
 /** The terminal's own foreground/background, as "SGR 39" and "SGR 49". */
 enum { TUI_COLOR_DEFAULT = 255 };
 
-/** Background of the selected table row.  A soft surface, because reverse
- * video is the thing that made this look like a curses application. */
-enum { TUI_SEL_BG = 236 };
+/** Background of the selected table row and alternating zebra row. */
+enum { TUI_SEL_BG = 25, TUI_ZEBRA_BG = 234 };
 
 #define TUI_STYLE(f, b, a)                                                     \
     ((tui_style){(unsigned char)(f), (unsigned char)(b), (unsigned char)(a)})
-/* Blue, in xterm-256 indices: 25 navy, 18 a shade darker, 75 bright, 111
- * pale, 61 slate, 189 a blue-grey body.  The greens and reds are kept for
- * meaning: free and used, healthy and broken. */
-#define TUI_PLAIN TUI_STYLE(189, TUI_COLOR_DEFAULT, 0)
-#define TUI_TITLE TUI_STYLE(252, 235, TUI_BOLD)
-/* Frames are quiet: a muted grey so the data, not the box, is what the eye
- * lands on.  Accent stays for the focused title and the selection. */
-#define TUI_FRAME TUI_STYLE(240, TUI_COLOR_DEFAULT, 0)
-#define TUI_LABEL TUI_STYLE(111, TUI_COLOR_DEFAULT, TUI_BOLD)
+/* Modern high-contrast xterm-256 dark-slate/navy palette:
+ *   17  deep navy header   24  steel-blue table hdr   25  royal-blue select
+ *   39  deep-sky badge     81  electric cyan accent   253 bright snow body
+ *   84  emerald good       220 warm amber warn        203 vivid coral bad */
+#define TUI_PLAIN TUI_STYLE(253, TUI_COLOR_DEFAULT, 0)
+#define TUI_TITLE TUI_STYLE(255, 17, TUI_BOLD)
+#define TUI_FRAME TUI_STYLE(242, TUI_COLOR_DEFAULT, 0)
+#define TUI_LABEL TUI_STYLE(159, 24, TUI_BOLD)
 #define TUI_GOOD TUI_STYLE(84, TUI_COLOR_DEFAULT, 0)
-#define TUI_WARN TUI_STYLE(222, TUI_COLOR_DEFAULT, 0)
+#define TUI_WARN TUI_STYLE(220, TUI_COLOR_DEFAULT, TUI_BOLD)
 #define TUI_BAD TUI_STYLE(203, TUI_COLOR_DEFAULT, TUI_BOLD)
-#define TUI_TAB_ON TUI_STYLE(16, 75, TUI_BOLD)
-/* Inactive tabs sit on the header bar's surface, not on the terminal's own
- * background, or the bar would look punched through. */
-#define TUI_TAB_OFF TUI_STYLE(110, 235, 0)
-#define TUI_ACCENT TUI_STYLE(75, TUI_COLOR_DEFAULT, TUI_BOLD)
-#define TUI_META TUI_STYLE(61, TUI_COLOR_DEFAULT, 0)
-#define TUI_KEYCAP TUI_STYLE(16, 111, TUI_BOLD)
-#define TUI_BAR TUI_STYLE(252, 235, 0)
+#define TUI_TAB_ON TUI_STYLE(16, 81, TUI_BOLD)
+#define TUI_TAB_OFF TUI_STYLE(153, 17, 0)
+#define TUI_ACCENT TUI_STYLE(81, TUI_COLOR_DEFAULT, TUI_BOLD)
+#define TUI_META TUI_STYLE(103, TUI_COLOR_DEFAULT, 0)
+#define TUI_KEYCAP TUI_STYLE(16, 81, TUI_BOLD)
+#define TUI_BADGE TUI_STYLE(16, 39, TUI_BOLD)
+#define TUI_BAR TUI_STYLE(253, 236, 0)
 
 /* Above the byte range, so a key code never collides with a character.
  * Every value is written out: the numbers are not a sequence to maintain. */
@@ -101,6 +98,7 @@ enum {
     TUI_KEY_TAB = 267,
     TUI_KEY_BACKTAB = 268,
     TUI_KEY_MOUSE = 269,
+    TUI_KEY_BS = 270,
 };
 
 enum { TUI_MAX_W = 500 };
@@ -283,6 +281,9 @@ tui_rect tui_modal_open(tui *t, int w, int h, const char *title,
 
 /** Fill the bottom row with a help line, left and right halves. */
 void tui_statusbar(tui *t, const char *left, const char *right);
+
+/** Render an inline action bar where "[key]Label" segments become keycap pills. */
+void tui_action_bar(tui *t, int x, int y, int w, const char *spec);
 
 #ifdef __cplusplus
 }

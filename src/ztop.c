@@ -1083,20 +1083,20 @@ static void draw_header(tui *t, const app *a) {
 
     (void)localtime_r(&clock_now, &tm);
     (void)strftime(now, sizeof now, "%H:%M:%S", &tm);
-    tui_fill(t, 0, 0, t->w, 1, ' ', TUI_BAR);
-    tui_printf(t, 0, 0, 11, TUI_KEYCAP, " ztop %s ", ZTOP_VERSION);
+    tui_fill(t, 0, 0, t->w, 1, ' ', TUI_TITLE);
+    tui_printf(t, 0, 0, 11, TUI_BADGE, " ztop %s ", ZTOP_VERSION);
 
     /* The clock never moves; the interval takes the slot before it, and
      * the identity takes what is left. */
     x = t->w - 9;
-    tui_printf(t, x, 0, 8, TUI_PLAIN, "%s", now);
+    tui_printf(t, x, 0, 8, TUI_TITLE, "%s", now);
     if (a->collect_ms > 0)
         (void)snprintf(seg, sizeof seg, "%ds %dms", a->interval, a->collect_ms);
     else
         (void)snprintf(seg, sizeof seg, "%ds <1ms", a->interval);
     if (x - 3 - (int)strlen(seg) > 12) {
         x -= 2 + (int)strlen(seg);
-        tui_printf(t, x, 0, (int)strlen(seg), TUI_META, "%s", seg);
+        tui_printf(t, x, 0, (int)strlen(seg), TUI_TAB_OFF, "%s", seg);
     }
     maxw = x - 3 - 11;
     if (maxw < 6)
@@ -2840,6 +2840,24 @@ static void sdd_cell(void *ctx, int row, int col, char *buf, size_t len) {
     }
 }
 
+static tui_style sj_rowstyle(void *ctx, int row) {
+    const app *a = ctx;
+    const jes_job *j;
+
+    if (row < 0 || row >= a->sj_rows)
+        return TUI_PLAIN;
+    j = &a->jjobs.job[a->sj_order[row]];
+    if (j->rc[0] == 'S' || j->rc[0] == 'U' ||
+        strncmp(j->rc, "JCL", 3) == 0 || strncmp(j->rc, "CAN", 3) == 0 ||
+        strncmp(j->rc, "SEC", 3) == 0 || strncmp(j->rc, "SYS", 3) == 0)
+        return TUI_BAD;
+    if (j->held)
+        return TUI_WARN;
+    if (strcmp(j->phase, "EXEC") == 0)
+        return TUI_GOOD;
+    return TUI_PLAIN;
+}
+
 static void draw_spool(tui *t, app *a, tui_rect r) {
     if (a->spool_lvl == 0) {
         if (!a->have_jjobs) {
@@ -2849,7 +2867,7 @@ static void draw_spool(tui *t, app *a, tui_rect r) {
         }
         a->sj_tbl.cols = sj_cols;
         a->sj_tbl.ncols = (int)(sizeof sj_cols / sizeof sj_cols[0]);
-        tui_table_draw(t, r, &a->sj_tbl, a->sj_rows, sj_cell, nullptr, a);
+        tui_table_draw(t, r, &a->sj_tbl, a->sj_rows, sj_cell, sj_rowstyle, a);
         return;
     }
     if (a->spool_lvl == 1) {
@@ -2984,6 +3002,20 @@ static void ss_cell(void *ctx, int row, int col, char *buf, size_t len) {
     }
 }
 
+static tui_style ss_rowstyle(void *ctx, int row) {
+    const app *a = ctx;
+    const zsubsys *s;
+
+    if (row < 0 || row >= a->ss_rows)
+        return TUI_PLAIN;
+    s = &a->subsys.sub[a->ss_order[row]];
+    if ((s->flg1 & 0x10u) != 0)
+        return TUI_BAD;
+    if (s->primary)
+        return TUI_ACCENT;
+    return s->ssvt != 0 ? TUI_GOOD : TUI_META;
+}
+
 static void draw_subsys(tui *t, app *a, tui_rect r) {
     if (!a->have_subsys) {
         tui_printf(t, r.x, r.y, r.w, TUI_BAD, "subsystems: z/OS only");
@@ -2991,7 +3023,7 @@ static void draw_subsys(tui *t, app *a, tui_rect r) {
     }
     a->ss_tbl.cols = ss_cols;
     a->ss_tbl.ncols = (int)(sizeof ss_cols / sizeof ss_cols[0]);
-    tui_table_draw(t, r, &a->ss_tbl, a->ss_rows, ss_cell, nullptr, a);
+    tui_table_draw(t, r, &a->ss_tbl, a->ss_rows, ss_cell, ss_rowstyle, a);
 }
 
 static void subsys_detail(tui *t, const app *a, tui_rect r) {
@@ -3095,8 +3127,7 @@ static void draw_middle(tui *t, app *a, tui_rect r) {
     const char *bar = panel_action_bar(a);
 
     if (bar != nullptr && r.h >= 2) {
-        tui_fill(t, r.x, r.y, r.w, 1, ' ', TUI_BAR);
-        tui_printf(t, r.x, r.y, r.w, TUI_ACCENT, "%s", bar);
+        tui_action_bar(t, r.x, r.y, r.w, bar);
         r.y++;
         r.h--;
     }
@@ -3358,17 +3389,22 @@ static void view(void *model, tui *t) {
     tui_fill(t, 0, t->h - 1, t->w, 1, ' ', TUI_BAR);
     tui_put(t, 0, t->h - 1, ":", 1, TUI_KEYCAP);
     tui_input_draw(t, (tui_rect){1, t->h - 1, t->w - 1, 1}, &a->cin, TUI_BAR);
-    /* A unique match is shown greyed where Tab would finish it. */
-    if (a->commanding && a->cin.pos == a->cin.len) {
+    /* A unique match is shown greyed after the cursor when typing the command
+     * word itself (never past the end of first->name or over the cursor). */
+    if (a->commanding && a->cin.pos == a->cin.len && a->cin.len > 0) {
         size_t plen = strcspn(a->cin.buf, " ");
-        const command *first;
-        size_t common;
-        int count;
 
-        first = command_prefix(a->cin.buf, plen, &common, &count);
-        if (count == 1 && first->name[plen] != '\0')
-            tui_printf(t, 2 + a->cin.len, t->h - 1, t->w - 2 - a->cin.len,
-                       TUI_META, "%s", first->name + a->cin.len);
+        if (a->cin.buf[plen] == '\0') {
+            const command *first;
+            size_t common;
+            int count;
+
+            first = command_prefix(a->cin.buf, plen, &common, &count);
+            if (count == 1 && plen < strlen(first->name))
+                tui_printf(t, 3 + a->cin.len, t->h - 1,
+                           t->w - 3 - a->cin.len, TUI_META, "%s",
+                           first->name + plen);
+        }
     }
 }
 
@@ -3717,8 +3753,8 @@ static bool update(tui_app *ui, const tui_msg *m) {
         job_open_spool_modal(a);
         return true;
     }
-    if ((m->key == TUI_KEY_ESC || m->key == TUI_KEY_DEL || m->key == '\b' ||
-         m->key == 127) &&
+    if ((m->key == TUI_KEY_ESC || m->key == TUI_KEY_BS ||
+         m->key == TUI_KEY_DEL || m->key == '\b') &&
         a->sec == SEC_SPOOL && a->spool_lvl > 0) {
         a->spool_lvl--;
         return true;
