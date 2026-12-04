@@ -15,6 +15,7 @@
 #   make test       parser and library under clang on Linux (sanitizers)
 #   make tidy       clang-tidy over what Linux can compile
 #   make demo       tui/demo, the library on its own
+#   make listing    z/OS: formatted Open XL listings in build/listing/
 #   make clean      remove what the targets above write
 #
 # z/OS only for ./ztop: VSMLIST, the PSA and the ASVT do not exist
@@ -60,6 +61,12 @@ PREFIX     = /usr/local
 SBINDIR    = $(PREFIX)/sbin
 LIBDIR     = $(PREFIX)/lib
 INCLUDEDIR = $(PREFIX)/include
+
+# Open XL 2.2 listing output (-mzos-listing=json) and its formatter.
+LISTDIR  = build/listing
+LISTFMT  = ibm-clang-listing-formatter
+LISTSRCS = src/ztop.c src/vsm.c src/sys.c src/uss.c src/mdb.c src/zmcs.c \
+           src/jes.c tui/tui.c
 
 # What Linux can compile: no z/OS services, no terminal.
 TESTCC    = cc
@@ -199,5 +206,20 @@ install-libs: libs
 	    -e 's|@INCLUDEDIR@|$(INCLUDEDIR)|g' tui/libtui.pc.in \
 	    > $(DESTDIR)$(LIBDIR)/pkgconfig/libtui.pc
 
+# Open XL 2.2 compiler listings: -mzos-listing=json writes the JSON
+# intermediate, and ibm-clang-listing-formatter renders object code plus
+# pseudo assembly into build/listing/*.lst.
+listing:
+	@mkdir -p $(LISTDIR)
+	@for f in $(LISTSRCS); do \
+	    b=`basename $$f .c`; \
+	    $(CC) $(CFLAGS) $(CPPFLAGS) -Isrc \
+	        -mzos-listing=json -mzos-listing-file-name=$(LISTDIR)/$$b.json \
+	        -c $$f -o $(LISTDIR)/$$b.o || exit 1; \
+	    $(LISTFMT) -o $(LISTDIR)/$$b.lst $(LISTDIR)/$$b.json || exit 1; \
+	    echo "$(LISTDIR)/$$b.lst"; \
+	done
+
 clean:
+	rm -rf $(LISTDIR)
 	rm -f ztop libzsys.a libtui.a src/ztop.o $(ZSYS_COBJ) $(ZSYS_AOBJ) $(TUI_OBJ) tests/test_vsm tests/test_sys tests/test_mdb tests/test_jes tui/test_tui tui/demo
