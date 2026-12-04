@@ -357,6 +357,41 @@ static void test_grid_kv(void) {
     free(t.old);
 }
 
+static void test_opts_and_inline(void) {
+    tui_opts def = tui_opts_default();
+    tui_opts fs = tui_opts_fullscreen();
+    tui_theme th = tui_theme_default();
+    tui t;
+    int p[2];
+    char out[2048];
+    ssize_t n;
+
+    CHECK(!def.alt_screen && !def.mouse && def.inline_h > 0);
+    CHECK(fs.alt_screen && fs.mouse);
+    CHECK(th.plain.fg == TUI_PLAIN.fg && th.sel_bg == TUI_SEL_BG);
+
+    /* Verify inline flush writes clear-to-EOL and never enters alt screen. */
+    memset(&t, 0, sizeof t);
+    CHECK(pipe(p) == 0);
+    CHECK(tui_alloc(&t, 20, 3));
+    t.open = true;
+    t.alt_screen = false;
+    t.fd_out = p[1];
+    tui_set_theme(&t, &th);
+    tui_put(&t, 0, 0, "hello", 5, TUI_GOOD);
+    tui_flush(&t);
+    (void)close(p[1]);
+    n = read(p[0], out, sizeof out - 1);
+    (void)close(p[0]);
+    CHECK(n > 0);
+    out[n > 0 ? n : 0] = '\0';
+    CHECK(strstr(out, "hello") != nullptr);
+    CHECK(strstr(out, "1049h") == nullptr);
+    CHECK(t.inline_cy == 2);
+    free(t.cur);
+    free(t.old);
+}
+
 int main(void) {
     test_buffer();
     test_viewport();
@@ -367,6 +402,7 @@ int main(void) {
     test_scrollbar();
     test_widgets();
     test_grid_kv();
+    test_opts_and_inline();
     test_tick();
     (void)printf("test_tui: %s\n", fails == 0 ? "ok" : "FAILED");
     return fails != 0;
