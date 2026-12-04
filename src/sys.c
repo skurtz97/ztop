@@ -608,3 +608,98 @@ bool zapf_parse(const unsigned char *ans, size_t len, zapf_list *out) {
     }
     return true;
 }
+
+#ifdef __MVS__
+static bool tcb_seen(const ztcb_list *l, uint32_t addr) {
+    for (int i = 0; i < l->ntcb; i++)
+        if (l->tcb[i].addr == addr)
+            return true;
+    return false;
+}
+
+static void tcb_read_prog(uintptr_t rb, char *dst, size_t len) {
+    unsigned char stab1;
+    uintptr_t cde;
+    char tmp[9];
+
+    dst[0] = '\0';
+    if (rb == 0)
+        return;
+    /* RBSTAB1 (+0x0A): bits 0..2 == 000 indicates a PRB (Program RB). */
+    stab1 = *(const unsigned char *)(rb + 0x0A);
+    if ((stab1 & 0xE0u) != 0)
+        return;
+    cde = ptr31(rd32(rb + 0x0C));
+    if (cde == 0)
+        return;
+    ebcdic(tmp, sizeof tmp, (const void *)(cde + 0x08), 8);
+    for (size_t i = 0; tmp[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)tmp[i];
+
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '@' ||
+              c == '#' || c == '$' || c == '_' || c == '-'))
+            return;
+    }
+    (void)snprintf(dst, len, "%s", tmp);
+}
+
+static void tcb_walk_dfs(ztcb_list *out, uintptr_t cur, int parent_idx,
+                         int depth, uintptr_t psatold) {
+    uintptr_t sib;
+
+    if (cur == 0 || depth > 16)
+        return;
+    if (out->ntcb >= ZTCB_MAX) {
+        out->truncated = true;
+        return;
+    }
+    if (tcb_seen(out, (uint32_t)cur))
+        return;
+
+    int idx = out->ntcb++;
+    ztcb *t = &out->tcb[idx];
+    uintptr_t rb = ptr31(rd32(cur + 0x00));
+    uintptr_t child = ptr31(rd32(cur + 0x88)); /* TCBLTC: first daughter */
+
+    *t = (ztcb){};
+    t->addr = (uint32_t)cur;
+    t->parent_addr = (uint32_t)ptr31(rd32(cur + 0x84)); /* TCBOTC */
+    t->rb = (uint32_t)rb;
+    t->parent = parent_idx;
+    t->depth = depth;
+    t->key = (unsigned char)((*(const unsigned char *)(cur + 0x1C) >> 4) & 0x0F);
+    t->flgs1 = *(const unsigned char *)(cur + 0x1D);
+    t->current = cur == psatold;
+    tcb_read_prog(rb, t->prog, sizeof t->prog);
+
+    /* Walk daughter chain via TCBLTC -> TCBNTC. */
+    for (sib = child; sib != 0 && out->ntcb < ZTCB_MAX;
+         sib = ptr31(rd32(sib + 0x80))) {
+        if (tcb_seen(out, (uint32_t)sib))
+            break;
+        tcb_walk_dfs(out, sib, idx, depth + 1, psatold);
+    }
+}
+#endif
+
+bool ztcb_read(ztcb_list *out) {
+    memset(out, 0, sizeof *out);
+#ifdef __MVS__
+    uintptr_t ascb = ptr31(rd32(0x224));    /* PSAAOLD */
+    uintptr_t psatold = ptr31(rd32(0x21C)); /* PSATOLD */
+    uintptr_t asxb, root;
+
+    if (ascb == 0)
+        return false;
+    asxb = ptr31(rd32(ascb + 0x6C)); /* ASCBASXB */
+    if (asxb == 0)
+        return false;
+    root = ptr31(rd32(asxb + 0x04)); /* ASXBFTCB */
+    if (root == 0)
+        return false;
+    tcb_walk_dfs(out, root, -1, 0, psatold);
+    return out->ntcb > 0;
+#else
+    return false;
+#endif
+}
