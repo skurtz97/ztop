@@ -40,10 +40,17 @@ z/OS for the real binary, with IBM Open XL in the path:
 
 ```sh
 make tag        # once after git checkout: tag the ASCII sources
-make            # ibm-clang -std=c23 -m64; the .S is assembled by HLASM
+make            # ibm-clang -std=c23 -m64; .S/.s are assembled by HLASM
+make auth       # extattr +ap ./ztop (APF + program control)
+make install    # install to $(DESTDIR)$(PREFIX)/sbin/ztop with extattr +ap
 make check      # storage, system and jobs
 make leakcheck  # every mode under the LE storage and heap checks
 ```
+
+`PREFIX` defaults to `/usr/local`, so `make install` installs to
+`/usr/local/sbin/ztop` and applies `extattr +ap`.  On z/OS UNIX, `extattr +a`
+is honored only on a file system mounted without `NOSETUID` (home directories
+are commonly mounted `NOSETUID`, whereas `/usr/local` is not).
 
 `make tag` matters because git leaves the files untagged, and the z/OS
 tools then read ASCII as EBCDIC: make spins on the Makefile, `sh` rejects
@@ -96,15 +103,18 @@ the detail pane gives way to a popup on `Enter`.
 | PAGING | auxiliary storage flags and the page data sets from ASMVT |
 | PS | PID, PPID, UID, state and CPU time per process, from `w_getpsent` |
 | FS | mount point, type, size, free space and read-only, from `w_getmntent` and `statvfs` |
-| LOG | the operator console, read only, from an extended MCS console (`-c`, needs APF) |
+| CONSOLE | live operator console (`MCSOPER`/`MCSOPMSG`) and MVS commands (`MGCRE`), needs APF |
+| SPOOL | JES2 jobs (`SSI 80`), job spool DDs (`STATDLST`), spool file browser (`SDSB`), and hold/release/cancel/purge (`SSI 85`) |
 
 | key | |
 | --- | --- |
-| `1`..`9` | the left menu's numbered row (`1` STORAGE, `2` SYSTEM, `3` JOBS, ...) |
+| `1`..`9` | the left menu's numbered row (`1` STORAGE, `2` SYSTEM, `3` JOBS, ..., `7` CONSOLE, `8` SPOOL) |
 | `a`..`d` | with STORAGE open, its areas (`1a` CSA, `1b` SQA, `1c` LSQA, `1d` PVT) |
-| `TAB`, `Shift-TAB`, `â`/`â` | move between the panes |
-| `[`, `]`, `â`/`â` in the left menu, wheel | previous / next row; the menu scrolls to keep it in sight |
-| `Enter` | open or fold the STORAGE group, move into the section's list, or open the popup's fields |
+| `TAB`, `Shift-TAB`, `Left`/`Right` | move between the panes |
+| `[`, `]`, `Up`/`Down` in the left menu, wheel | previous / next row; the menu scrolls to keep it in sight |
+| `Enter` | open/fold STORAGE, drill into SPOOL DDs or browse a spool file, or open details |
+| `x` | SDSF-style row line command (`PS`: `k`/`K` kill; `JOBS`: `c` cancel; `SPOOL`: `s`/`?` DDs, `h` hold, `a` release, `c` cancel, `p` purge) |
+| `K` | in `PS`: prompt to send `SIGTERM` to the selected PID |
 | `p` | pause/resume refresh |
 | `r` | collect now |
 | `+`/`-` | refresh 1..60 s |
@@ -112,8 +122,8 @@ the detail pane gives way to a popup on `Enter`.
 | wheel, click a row | scroll, select a row |
 | `s`, `S` | next sort column, reverse it (the header shows both) |
 | `t` | in the private area: fold the subpools by owning TCB |
-| `/` | filter the table (`Enter` keeps it, `ESC` clears it) |
-| `:` | focus the command line on the last row: `csa` `sqa` `lsqa` `pvt` `sys` `jobs` `page` `ps` `fs` `log` `sort <column>` `filter <text>` `interval <seconds>` `refresh` `fold` `pause` `help` `quit` |
+| `/` | filter the table (`Enter` keeps it, `ESC` clears it), or issue an MVS command in `CONSOLE` |
+| `:` | focus the command line: `csa` `sqa` `lsqa` `pvt` `sys` `jobs` `page` `ps` `fs` `log` `spool` (`st`) `sort <col>` `filter <text>` `interval <s>` `refresh` `fold` `pause` `cmd <mvs>` (`/<mvs>`) `kill [sig]` `hold` `release` `cancel` `purge` `help` `quit` |
 | `?` | help |
 | `q` | quit |
 
