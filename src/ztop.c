@@ -1145,7 +1145,7 @@ static const tui_binding keymap[] = {
     {"/", "filter", "moving", MB_FILTERABLE, true},
     {"t", "fold TCBs", "moving", MB_FOLD, false},
     /* SDSF-style row actions */
-    {"?", "spool DDs", "actions", (1u << SEC_JOBS) | MB_SPOOL, false},
+    {"?", "spool DDs", "actions", MB_SPOOL, false},
     {"h a", "hold / rel", "actions", MB_SPOOL, false},
     {"c p", "cancel / prg", "actions", MB_SPOOL, false},
     {"c", "cancel", "actions", (1u << SEC_JOBS) | (1u << SEC_USERS), false},
@@ -1156,9 +1156,8 @@ static const tui_binding keymap[] = {
     {"P", "pause", "the screen", MB_ALL, false},
     {"r", "refresh", "the screen", MB_ALL, false},
     {"+ -", "1..60 s", "the screen", MB_ALL, false},
-    {"H", "help", "the screen", (1u << SEC_JOBS) | MB_SPOOL, true},
-    {"?", "help", "the screen",
-     MB_ALL & ~((1u << SEC_JOBS) | MB_SPOOL), true},
+    {"H", "help", "the screen", MB_SPOOL, true},
+    {"?", "help", "the screen", MB_ALL & ~MB_SPOOL, true},
     {"q", "quit", "the screen", MB_ALL, true},
 };
 enum { KEYMAP_COUNT = (int)(sizeof keymap / sizeof keymap[0]) };
@@ -3950,7 +3949,7 @@ static int linecmd_list(const app *a, linecmd_item *out, int max) {
         if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full DD properties modal"};
     } else if (a->sec == SEC_JOBS) {
         if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full address space detail modal"};
-        if (n < max) out[n++] = (linecmd_item){'?', "Spool DDs", "Open matching JES2 spool DDs"};
+        if (n < max) out[n++] = (linecmd_item){'j', "Spool DDs", "Open matching JES2 spool DDs"};
         if (n < max) out[n++] = (linecmd_item){'i', "Display", "Issue MVS D A,<name> on console"};
         if (n < max) out[n++] = (linecmd_item){'c', "Cancel", "Issue MVS C <name> via console"};
     } else if (a->sec == SEC_USERS) {
@@ -4086,7 +4085,7 @@ static void exec_linecmd(app *a, char key) {
         if (key == 's' || key == 'S')
             spool_open_file(a);
     } else if (a->sec == SEC_JOBS) {
-        if (key == '?' || key == 's' || key == 'S')
+        if (key == 'j' || key == 'J' || key == 's' || key == 'S')
             job_open_spool_modal(a);
         else if (key == 'c' || key == 'C')
             job_ask_cancel(a);
@@ -4352,7 +4351,7 @@ static void draw_overview(tui *t, app *a, tui_rect r) {
 static const char *panel_action_bar(const app *a) {
     switch (a->sec) {
     case SEC_JOBS:
-        return "Keys: [Enter/s]Detail  [x]Line Cmds  [?]Spool  [c]Cancel  [o/O]Sort  [/]Filter";
+        return "Keys: [Enter/s]Detail  [x]Line Cmds  [i]Display  [c]Cancel  [o/O]Sort  [/]Filter";
     case SEC_SPOOL:
         if (a->spool_lvl == 0)
             return "Keys: [Enter/s]DDs  [x]Line Cmds  [h]Hold  [a]Rel  [c]Can  [p]Purge  [/]Filter";
@@ -5125,9 +5124,7 @@ static bool update(tui_app *ui, const tui_msg *m) {
         return false;
     }
     if (m->key == '?') {
-        if (a->sec == SEC_JOBS)
-            job_open_spool_modal(a);
-        else if (a->sec == SEC_SPOOL && a->spool_lvl == 0)
+        if (a->sec == SEC_SPOOL && a->spool_lvl == 0)
             spool_open_dds_modal(a);
         else
             a->help = true;
