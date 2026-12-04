@@ -99,32 +99,38 @@ the detail pane gives way to a popup on `Enter`.
 | STORAGE | the four areas, anything allocated and free in each |
 | CSA, SQA, LSQA, PVT | one subpool table per area; the private area folds by owning TCB |
 | SYSTEM | system and host, IPL date and time, real storage, address spaces |
-| JOBS | ASID, job name and ASCB address for every address space |
+| ADDR SPACES | active MVS address spaces from ASVT/ASCB (`3` / `:as` / `:da`) |
+| JOBS | JES2 jobs (`SSI 80`), job spool DDs (`STATDLST`), spool browser (`SDSB`), and hold/release/cancel/purge (`SSI 85`) (`4` / `:jobs` / `:st`) |
 | PAGING | auxiliary storage flags and the page data sets from ASMVT |
-| PS | PID, PPID, UID, state and CPU time per process, from `w_getpsent` |
-| FS | mount point, type, size, free space and read-only, from `w_getmntent` and `statvfs` |
+| PROCESSES | PID, PPID, UID, state and CPU time per process, from `w_getpsent` |
+| FILE SYSTEMS | mount point, type, size, free space and read-only, from `w_getmntent` and `statvfs` |
 | CONSOLE | live operator console (`MCSOPER`/`MCSOPMSG`) and MVS commands (`MGCRE`), needs APF |
-| SPOOL | JES2 jobs (`SSI 80`), job spool DDs (`STATDLST`), spool file browser (`SDSB`), and hold/release/cancel/purge (`SSI 85`) |
+| SUBSYSTEMS | MVS subsystems from the CVT/JESCT/SSCT chain (`9` / `:subsys` / `:ssi`) |
+
+Every panel shows an inline action bar at the top of its table listing its active keys.
 
 | key | |
 | --- | --- |
-| `1`..`9` | the left menu's numbered row (`1` STORAGE, `2` SYSTEM, `3` JOBS, ..., `7` CONSOLE, `8` SPOOL) |
-| `a`..`d` | with STORAGE open, its areas (`1a` CSA, `1b` SQA, `1c` LSQA, `1d` PVT) |
+| `1`..`9` | jump to section and focus its table (`1` STORAGE, `2` SYSTEM, `3` ADDR SPACES, `4` JOBS, `5` PAGING, `6` PROCESSES, `7` FILE SYSTEMS, `8` CONSOLE, `9` SUBSYSTEMS) |
+| `a`..`d` | when STORAGE is open and focused: its areas (`1a` CSA, `1b` SQA, `1c` LSQA, `1d` PVT) |
 | `TAB`, `Shift-TAB`, `Left`/`Right` | move between the panes |
 | `[`, `]`, `Up`/`Down` in the left menu, wheel | previous / next row; the menu scrolls to keep it in sight |
-| `Enter` | open/fold STORAGE, drill into SPOOL DDs or browse a spool file, or open details |
-| `x` | SDSF-style row line command (`PS`: `k`/`K` kill; `JOBS`: `c` cancel; `SPOOL`: `s`/`?` DDs, `h` hold, `a` release, `c` cancel, `p` purge) |
-| `K` | in `PS`: prompt to send `SIGTERM` to the selected PID |
-| `p` | pause/resume refresh |
+| `Enter` | open/fold STORAGE, drill into JOBS DDs or browse a spool file, or open details |
+| `?` / `s` | in `JOBS`: open selected job's spool DDs (or browse DD); in `ADDR SPACES`: open spool DDs if JES2 job |
+| `h`, `a`, `c`, `p` | in `JOBS`: direct SDSF row actions -- hold, release, cancel, purge (`[y/N]` confirm) |
+| `c` | in `ADDR SPACES`: cancel selected address space via console (`[y/N]` confirm) |
+| `K`, `X` | in `PROCESSES`: send `SIGTERM` or `SIGKILL` to selected PID (`[y/N]` confirm) |
+| `x` | optional line-command prompt bar on actionable panels |
+| `P` | pause/resume refresh |
 | `r` | collect now |
 | `+`/`-` | refresh 1..60 s |
 | `j`/`k`, arrows, `PgUp`/`PgDn`, `g`/`G` | move and scroll the selected list |
 | wheel, click a row | scroll, select a row |
-| `s`, `S` | next sort column, reverse it (the header shows both) |
-| `t` | in the private area: fold the subpools by owning TCB |
+| `s`, `S` | in STORAGE / ADDR SPACES: next sort column, reverse it |
+| `t` | in PVT: fold subpools by owning TCB |
 | `/` | filter the table (`Enter` keeps it, `ESC` clears it), or issue an MVS command in `CONSOLE` |
-| `:` | focus the command line: `csa` `sqa` `lsqa` `pvt` `sys` `jobs` `page` `ps` `fs` `log` `spool` (`st`) `sort <col>` `filter <text>` `interval <s>` `refresh` `fold` `pause` `cmd <mvs>` (`/<mvs>`) `kill [sig]` `hold` `release` `cancel` `purge` `help` `quit` |
-| `?` | help |
+| `:` | focus the command line: `csa` `sqa` `lsqa` `pvt` `sys` `as` (`da`) `jobs` (`st`/`spool`) `page` `ps` `fs` `log` `subsys` (`ssi`) `sort <col>` `filter <text>` `interval <s>` `refresh` `fold` `pause` `cmd <mvs>` (`/<mvs>`) `kill [sig]` `hold` `release` `cancel` `purge` `help` `quit` |
+| `H` / `?` | help (`H` everywhere; `?` on views other than `JOBS`/`ADDR SPACES`) |
 | `q` | quit |
 
 Each table remembers its own selection and scroll position, so switching

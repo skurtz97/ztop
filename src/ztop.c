@@ -398,17 +398,19 @@ enum {
     SEC_FS,
     SEC_LOG,
     SEC_SPOOL,
+    SEC_SUBSYS,
     SEC_STORAGE, /* the group row: the four areas as one openable folder */
     SEC_COUNT
 };
 static const char *const sec_names[SEC_COUNT] = {
-    "CSA",    "SQA",       "LSQA",         "PVT",     "SYSTEM",  "JOBS",
-    "PAGING", "PROCESSES", "FILE SYSTEMS", "CONSOLE", "SPOOL",   "STORAGE",
+    "CSA",    "SQA",       "LSQA",         "PVT",     "SYSTEM",
+    "ADDR SPACES", "PAGING", "PROCESSES",  "FILE SYSTEMS", "CONSOLE",
+    "JOBS",   "SUBSYSTEMS", "STORAGE",
 };
 /* The collector and the storage code predate the browser and switch on
  * tab and sub; the browser keeps those two derived from the section. */
-static const int sec_tab[SEC_COUNT] = {0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 0};
-static const int sec_sub[SEC_COUNT] = {0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0};
+static const int sec_tab[SEC_COUNT] = {0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0};
+static const int sec_sub[SEC_COUNT] = {0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
 typedef struct app {
     vsm_info info[4];
@@ -490,9 +492,11 @@ typedef struct app {
     int confirm_sig;
     char confirm_target[16];
     char confirm_msg[96];
-    /* JES2 spool browser: 0 = jobs, 1 = job DDs, 2 = spool file lines. */
+    /* JES2 jobs & spool browser: 0 = jobs, 1 = job DDs, 2 = spool lines. */
     jes_job_list jjobs;
     bool have_jjobs;
+    int sj_order[JES_MAX_JOBS];
+    int sj_rows;
     jes_dd_list jdds;
     bool have_jdds;
     char spool_job[24];
@@ -505,6 +509,12 @@ typedef struct app {
     tui_table sj_tbl;
     tui_table sdd_tbl;
     tui_viewport sp_vp;
+    /* MVS subsystems from CVT -> JESCT -> SSCT chain. */
+    zsubsys_list subsys;
+    bool have_subsys;
+    int ss_order[ZSUBSYS_MAX];
+    int ss_rows;
+    tui_table ss_tbl;
 } app;
 
 enum {
@@ -556,6 +566,9 @@ static void log_cmd(app *a, const char *text);
 static void spool_refresh_jobs(app *a);
 static void spool_open_dds(app *a);
 static void spool_open_file(app *a);
+static void filter_spool(app *a);
+static void filter_subsys(app *a);
+static void subsys_refresh(app *a);
 
 /* The console is named after the caller, so two people (or two sessions)
  * do not collide on one name and the RACF profile can be that user's
@@ -657,6 +670,8 @@ static tui_viewport *vp_of(app *a) {
             return &a->sp_vp;
         return &a->sj_tbl.vp;
     }
+    if (a->sec == SEC_SUBSYS)
+        return &a->ss_tbl.vp;
     return &a->kv_vp;
 }
 
@@ -680,8 +695,10 @@ static int vrows(const app *a) {
             return a->jdds.ndd;
         if (a->spool_lvl == 2)
             return a->jspool.nline;
-        return a->jjobs.njob;
+        return a->sj_rows;
     }
+    if (a->sec == SEC_SUBSYS)
+        return a->ss_rows;
     if (a->sec == SEC_STORAGE)
         return 4;
     return build_rows(a, tmp, 16);
@@ -1010,46 +1027,49 @@ enum {
     MB_STORAGE = (1u << SEC_CSA) | (1u << SEC_SQA) | (1u << SEC_LSQA) |
         (1u << SEC_PVT),
     MB_SORTABLE = MB_STORAGE | (1u << SEC_JOBS),
+    MB_FILTERABLE = MB_SORTABLE | (1u << SEC_SPOOL) | (1u << SEC_SUBSYS),
     MB_FOLD = 1u << SEC_PVT,
     MB_PS = 1u << SEC_PS,
     MB_LOG = 1u << SEC_LOG,
     MB_SPOOL = 1u << SEC_SPOOL,
+    MB_SUBSYS = 1u << SEC_SUBSYS,
     MB_ROWACT = (1u << SEC_PS) | (1u << SEC_JOBS) | (1u << SEC_SPOOL),
     MB_ALL = (1u << SEC_COUNT) - 1,
 };
 
-/* One table drives the footer hint and the ? overlay, so a key that moves
- * cannot be documented in one place and forgotten in the other. */
+/* One table drives the footer hint and the help overlay, so a key that
+ * moves cannot be documented in one place and forgotten in the other. */
 static const tui_binding keymap[] = {
     /* panes */
     {"1-9", "section", "panes", MB_ALL, true},
-    {"1a", "a storage area", "panes", MB_ALL, false},
-    {"TAB", "pane", "panes", MB_ALL, true},
-    {"S-TAB", "pane", "panes", MB_ALL, false},
-    {"[ ]", "section", "panes", MB_ALL, false},
-    {"Enter", "into, details", "panes", MB_ALL, false},
+    {"1a-1d", "storage area", "panes", MB_STORAGE | (1u << SEC_STORAGE), false},
+    {"TAB", "switch pane", "panes", MB_ALL, true},
+    {"[ ]", "prev/next sec", "panes", MB_ALL, false},
+    {"Enter", "open / detail", "panes", MB_ALL, false},
     {":", "command", "panes", MB_ALL, true},
     /* moving */
-    {"j k", "one row", "moving", MB_ALL, false},
-    {"PgUp PgDn", "a page", "moving", MB_ALL, false},
-    {"g G", "first, last", "moving", MB_ALL, false},
-    {"wheel", "scroll", "moving", MB_ALL, false},
-    {"s S", "sort, reverse", "moving", MB_SORTABLE, true},
-    {"/", "filter", "moving", MB_SORTABLE, false},
+    {"j k", "up / down", "moving", MB_ALL, false},
+    {"PgUp PgDn", "page", "moving", MB_ALL, false},
+    {"g G", "top / bottom", "moving", MB_ALL, false},
+    {"s S", "sort / rev", "moving", MB_SORTABLE, true},
+    {"/", "filter", "moving", MB_FILTERABLE, true},
     {"t", "fold TCBs", "moving", MB_FOLD, false},
-    /* actions */
-    {"?", "spool DDs", "actions", (1u << SEC_JOBS) | (1u << SEC_SPOOL), true},
-    {"x", "line cmd", "actions", MB_ROWACT, true},
-    {"K", "kill pid", "actions", MB_PS, true},
+    /* SDSF-style row actions */
+    {"? / s", "spool DDs", "actions", MB_SPOOL, true},
+    {"h a", "hold / rel", "actions", MB_SPOOL, true},
+    {"c p", "cancel / prg", "actions", MB_SPOOL, true},
+    {"c / ?", "cancel / DDs", "actions", 1u << SEC_JOBS, true},
+    {"K / X", "TERM / KILL", "actions", MB_PS, true},
     {"/", "MVS cmd", "actions", MB_LOG, true},
+    {"x", "line cmd bar", "actions", MB_ROWACT, false},
     /* the screen */
-    {"q", "quit", "the screen", MB_ALL, true},
-    {"p", "pause", "the screen", MB_ALL, false},
-    {"r", "refresh now", "the screen", MB_ALL, false},
+    {"P", "pause", "the screen", MB_ALL, false},
+    {"r", "refresh", "the screen", MB_ALL, false},
     {"+ -", "1..60 s", "the screen", MB_ALL, false},
-    {"H", "help", "the screen", (1u << SEC_JOBS) | (1u << SEC_SPOOL), true},
+    {"H", "help", "the screen", (1u << SEC_JOBS) | MB_SPOOL, true},
     {"?", "help", "the screen",
-     MB_ALL & ~((1u << SEC_JOBS) | (1u << SEC_SPOOL)), true},
+     MB_ALL & ~((1u << SEC_JOBS) | MB_SPOOL), true},
+    {"q", "quit", "the screen", MB_ALL, true},
 };
 enum { KEYMAP_COUNT = (int)(sizeof keymap / sizeof keymap[0]) };
 
@@ -1518,6 +1538,9 @@ static void set_sec(app *a, int sec) {
     } else if (sec == SEC_JOBS || sec == SEC_SPOOL) {
         if (!a->have_jjobs)
             spool_refresh_jobs(a);
+    } else if (sec == SEC_SUBSYS) {
+        if (!a->have_subsys)
+            subsys_refresh(a);
     }
 }
 
@@ -1527,12 +1550,18 @@ static void filter_changed(app *a) {
     (void)snprintf(a->filter, sizeof a->filter, "%s", a->fin.buf);
     order_storage(a);
     build_pvt(a);
+    filter_spool(a);
+    filter_subsys(a);
     a->storage.vp.sel = 0;
     a->storage.vp.top = 0;
     a->pvt_vp.sel = 0;
     a->pvt_vp.top = 0;
     a->jobs.vp.sel = 0;
     a->jobs.vp.top = 0;
+    a->sj_tbl.vp.sel = 0;
+    a->sj_tbl.vp.top = 0;
+    a->ss_tbl.vp.sel = 0;
+    a->ss_tbl.vp.top = 0;
 }
 
 /* ---- the command line ---- */
@@ -1572,12 +1601,15 @@ static const command commands[] = {
     {"lsqa", nullptr, "", "the LSQA subpools", SEC_LSQA},
     {"pvt", nullptr, "", "the private-area subpools", SEC_PVT},
     {"sys", "system", "", "system, IPL and real storage", SEC_SYSTEM},
-    {"jobs", "da", "", "address spaces", SEC_JOBS},
+    {"as", "da", "", "MVS address spaces (ASVT/ASCB)", SEC_JOBS},
+    {"addr", nullptr, "", "MVS address spaces (ASVT/ASCB)", SEC_JOBS},
+    {"jobs", "st", "", "JES2 jobs, spool DDs and output", SEC_SPOOL},
+    {"spool", nullptr, "", "JES2 jobs, spool DDs and output", SEC_SPOOL},
     {"page", "paging", "", "auxiliary storage", SEC_PAGING},
     {"ps", nullptr, "", "processes", SEC_PS},
     {"fs", nullptr, "", "file systems", SEC_FS},
     {"log", "console", "", "the MCS console", SEC_LOG},
-    {"spool", "st", "", "JES2 spool jobs, DDs and output", SEC_SPOOL},
+    {"subsys", "ssi", "", "MVS subsystems (SSCVT/SSCT)", SEC_SUBSYS},
     {"sort", nullptr, "<column>", "sort this table", ACT_SORT},
     {"filter", nullptr, "<text>", "filter, empty clears", ACT_FILTER},
     {"interval", nullptr, "<seconds>", "refresh 1..60 s", ACT_INTERVAL},
@@ -1866,21 +1898,74 @@ static jes_work *spool_work(void) {
 #endif
 }
 
+static void filter_spool(app *a) {
+    int n = 0;
+
+    if (!a->have_jjobs) {
+        a->sj_rows = 0;
+        return;
+    }
+    for (int i = 0; i < a->jjobs.njob; i++) {
+        const jes_job *j = &a->jjobs.job[i];
+        char key[64];
+
+        (void)snprintf(key, sizeof key, "%s %s %s %s %s %s %s", j->name,
+                       j->jobid, j->owner, j->type, j->cls, j->phase, j->rc);
+        if (match(key, a->filter))
+            a->sj_order[n++] = i;
+    }
+    a->sj_rows = n;
+    if (a->sj_tbl.vp.sel >= n)
+        a->sj_tbl.vp.sel = n > 0 ? n - 1 : 0;
+}
+
+static void filter_subsys(app *a) {
+    int n = 0;
+
+    if (!a->have_subsys) {
+        a->ss_rows = 0;
+        return;
+    }
+    for (int i = 0; i < a->subsys.nsub; i++) {
+        const zsubsys *s = &a->subsys.sub[i];
+        char key[32];
+
+        (void)snprintf(key, sizeof key, "%s %s %s", s->name,
+                       s->ssvt != 0 ? "ACTIVE" : "INACTIVE",
+                       s->primary ? "PRIMARY"
+                                  : (s->sscx != 0 ? "DYN" : "STATIC"));
+        if (match(key, a->filter))
+            a->ss_order[n++] = i;
+    }
+    a->ss_rows = n;
+    if (a->ss_tbl.vp.sel >= n)
+        a->ss_tbl.vp.sel = n > 0 ? n - 1 : 0;
+}
+
+static void subsys_refresh(app *a) {
+    a->have_subsys = zsubsys_read(&a->subsys);
+    filter_subsys(a);
+}
+
+static const jes_job *spool_selected_job(const app *a) {
+    if (!a->have_jjobs || a->sj_rows == 0 || a->sj_tbl.vp.sel < 0 ||
+        a->sj_tbl.vp.sel >= a->sj_rows)
+        return nullptr;
+    return &a->jjobs.job[a->sj_order[a->sj_tbl.vp.sel]];
+}
+
 static void spool_refresh_jobs(app *a) {
     a->have_jjobs = jes_list_jobs(spool_work(), &a->jjobs);
-    if (a->sj_tbl.vp.sel >= a->jjobs.njob)
-        a->sj_tbl.vp.sel = a->jjobs.njob > 0 ? a->jjobs.njob - 1 : 0;
+    filter_spool(a);
 }
 
 static void spool_open_dds(app *a) {
-    const jes_job *j;
+    const jes_job *j = spool_selected_job(a);
 
-    if (!a->have_jjobs || a->jjobs.njob == 0 || a->sj_tbl.vp.sel < 0 ||
-        a->sj_tbl.vp.sel >= a->jjobs.njob) {
-        (void)snprintf(a->note, sizeof a->note, "spool: no job selected");
+    if (j == nullptr) {
+        (void)snprintf(a->note, sizeof a->note, "jobs: no job selected");
         return;
     }
-    j = &a->jjobs.job[a->sj_tbl.vp.sel];
     (void)snprintf(a->spool_job, sizeof a->spool_job, "%s %s", j->name,
                    j->jobid);
     a->have_jdds = jes_list_dds(spool_work(), j->jobid, &a->jdds);
@@ -1914,14 +1999,12 @@ static void spool_open_file(app *a) {
  * page 3 (JOBS).  Matches the address space's job name against JES2 SSI 80
  * jobs (preferring an active/executing job if several share the name). */
 static void spool_open_dds_modal(app *a) {
-    const jes_job *j;
+    const jes_job *j = spool_selected_job(a);
 
-    if (!a->have_jjobs || a->jjobs.njob == 0 || a->sj_tbl.vp.sel < 0 ||
-        a->sj_tbl.vp.sel >= a->jjobs.njob) {
-        (void)snprintf(a->note, sizeof a->note, "spool: no job selected");
+    if (j == nullptr) {
+        (void)snprintf(a->note, sizeof a->note, "jobs: no job selected");
         return;
     }
-    j = &a->jjobs.job[a->sj_tbl.vp.sel];
     (void)snprintf(a->spool_job, sizeof a->spool_job, "%s %s", j->name,
                    j->jobid);
     a->have_jdds = jes_list_dds(spool_work(), j->jobid, &a->jdds);
@@ -1962,16 +2045,15 @@ static void job_open_spool_modal(app *a) {
 }
 
 static void spool_ask_mod(app *a, int kind, const char *verb) {
-    const jes_job *j;
+    const jes_job *j =
+        (a->sec == SEC_SPOOL && a->spool_lvl == 0) ? spool_selected_job(a)
+                                                   : nullptr;
 
-    if (a->sec != SEC_SPOOL || a->spool_lvl != 0 || !a->have_jjobs ||
-        a->jjobs.njob == 0 || a->sj_tbl.vp.sel < 0 ||
-        a->sj_tbl.vp.sel >= a->jjobs.njob) {
-        (void)snprintf(a->note, sizeof a->note,
-                       "%s: select a job in SPOOL", verb);
+    if (j == nullptr) {
+        (void)snprintf(a->note, sizeof a->note, "%s: select a job in JOBS",
+                       verb);
         return;
     }
-    j = &a->jjobs.job[a->sj_tbl.vp.sel];
     a->confirming = true;
     a->confirm_kind = kind;
     (void)snprintf(a->confirm_target, sizeof a->confirm_target, "%s", j->jobid);
@@ -2696,11 +2778,11 @@ static void sj_cell(void *ctx, int row, int col, char *buf, size_t len) {
     const app *a = ctx;
     const jes_job *j;
 
-    if (row >= a->jjobs.njob) {
+    if (row >= a->sj_rows) {
         buf[0] = '\0';
         return;
     }
-    j = &a->jjobs.job[row];
+    j = &a->jjobs.job[a->sj_order[row]];
     switch (col) {
     case 0:
         (void)snprintf(buf, len, "%s", j->name);
@@ -2762,19 +2844,19 @@ static void draw_spool(tui *t, app *a, tui_rect r) {
     if (a->spool_lvl == 0) {
         if (!a->have_jjobs) {
             tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s",
-                       a->jjobs.err[0] != '\0' ? a->jjobs.err : "no spool");
+                       a->jjobs.err[0] != '\0' ? a->jjobs.err : "no jobs");
             return;
         }
         a->sj_tbl.cols = sj_cols;
         a->sj_tbl.ncols = (int)(sizeof sj_cols / sizeof sj_cols[0]);
-        tui_table_draw(t, r, &a->sj_tbl, a->jjobs.njob, sj_cell, nullptr, a);
+        tui_table_draw(t, r, &a->sj_tbl, a->sj_rows, sj_cell, nullptr, a);
         return;
     }
     if (a->spool_lvl == 1) {
         if (r.h < 2)
             return;
-        tui_printf(t, r.x, r.y, r.w, TUI_ACCENT, "DDs: %s  (Enter=browse, ESC=back)",
-                   a->spool_job);
+        tui_printf(t, r.x, r.y, r.w, TUI_ACCENT,
+                   "DDs: %s  (Enter/s:Browse  Esc/Bksp:Back)", a->spool_job);
         if (!a->have_jdds) {
             tui_printf(t, r.x, r.y + 1, r.w, TUI_BAD, "%s",
                        a->jdds.err[0] != '\0' ? a->jdds.err : "no DDs");
@@ -2788,8 +2870,8 @@ static void draw_spool(tui *t, app *a, tui_rect r) {
     }
     if (r.h < 2)
         return;
-    tui_printf(t, r.x, r.y, r.w, TUI_ACCENT, "%s  (ESC=back%s)", a->spool_dd,
-               a->jspool.truncated ? ", truncated" : "");
+    tui_printf(t, r.x, r.y, r.w, TUI_ACCENT, "%s  (Esc/Bksp:Back%s)",
+               a->spool_dd, a->jspool.truncated ? ", truncated" : "");
     if (!a->have_jspool) {
         tui_printf(t, r.x, r.y + 1, r.w, TUI_BAD, "%s",
                    a->jspool.err[0] != '\0' ? a->jspool.err : "unreadable");
@@ -2806,15 +2888,14 @@ static void draw_spool(tui *t, app *a, tui_rect r) {
 
 static void spool_detail(tui *t, const app *a, tui_rect r) {
     if (a->spool_lvl == 0) {
-        const jes_job *j;
+        const jes_job *j = spool_selected_job(a);
         field f[7];
 
-        if (!a->have_jjobs || a->jjobs.njob == 0) {
+        if (j == nullptr) {
             tui_printf(t, r.x, r.y, r.w, a->have_jjobs ? TUI_META : TUI_BAD,
                        "%s", a->have_jjobs ? "no jobs" : a->jjobs.err);
             return;
         }
-        j = &a->jjobs.job[a->sj_tbl.vp.sel];
         f[0] = (field){"job", j->name, TUI_ACCENT};
         f[1] = (field){"jobid", j->jobid, TUI_PLAIN};
         f[2] = (field){"owner", j->owner, TUI_PLAIN};
@@ -2854,6 +2935,94 @@ static void spool_detail(tui *t, const app *a, tui_rect r) {
                    a->jspool.line[a->sp_vp.sel]);
 }
 
+static const tui_col ss_cols[] = {
+    {"NAME", 6, false},   {"STATUS", 10, false}, {"TYPE", 9, false},
+    {"SSVT", 10, false},  {"SSCT", 10, false},
+};
+
+static const char *subsys_status(const zsubsys *s) {
+    if ((s->flg1 & 0x10u) != 0)
+        return "DELETED";
+    return s->ssvt != 0 ? "ACTIVE" : "INACTIVE";
+}
+
+static const char *subsys_type(const zsubsys *s) {
+    if (s->primary)
+        return "PRIMARY";
+    if (s->ssid == 2)
+        return "JES2";
+    if (s->ssid == 3)
+        return "JES3";
+    return s->sscx != 0 ? "DYNAMIC" : "STATIC";
+}
+
+static void ss_cell(void *ctx, int row, int col, char *buf, size_t len) {
+    const app *a = ctx;
+    const zsubsys *s;
+
+    if (row >= a->ss_rows) {
+        buf[0] = '\0';
+        return;
+    }
+    s = &a->subsys.sub[a->ss_order[row]];
+    switch (col) {
+    case 0:
+        (void)snprintf(buf, len, "%s", s->name);
+        break;
+    case 1:
+        (void)snprintf(buf, len, "%s", subsys_status(s));
+        break;
+    case 2:
+        (void)snprintf(buf, len, "%s", subsys_type(s));
+        break;
+    case 3:
+        (void)snprintf(buf, len, "%08X", (unsigned)s->ssvt);
+        break;
+    default:
+        (void)snprintf(buf, len, "%08X", (unsigned)s->ssct);
+        break;
+    }
+}
+
+static void draw_subsys(tui *t, app *a, tui_rect r) {
+    if (!a->have_subsys) {
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "subsystems: z/OS only");
+        return;
+    }
+    a->ss_tbl.cols = ss_cols;
+    a->ss_tbl.ncols = (int)(sizeof ss_cols / sizeof ss_cols[0]);
+    tui_table_draw(t, r, &a->ss_tbl, a->ss_rows, ss_cell, nullptr, a);
+}
+
+static void subsys_detail(tui *t, const app *a, tui_rect r) {
+    const zsubsys *s;
+    char ssct_s[16], ssvt_s[16], sscx_s[16], flags_s[32];
+    field f[7];
+
+    if (!a->have_subsys || a->ss_rows == 0 || a->ss_tbl.vp.sel < 0 ||
+        a->ss_tbl.vp.sel >= a->ss_rows) {
+        tui_printf(t, r.x, r.y, r.w, a->have_subsys ? TUI_META : TUI_BAD, "%s",
+                   a->have_subsys ? "no subsystems" : "z/OS only");
+        return;
+    }
+    s = &a->subsys.sub[a->ss_order[a->ss_tbl.vp.sel]];
+    (void)snprintf(ssct_s, sizeof ssct_s, "%08X", (unsigned)s->ssct);
+    (void)snprintf(ssvt_s, sizeof ssvt_s, "%08X", (unsigned)s->ssvt);
+    (void)snprintf(sscx_s, sizeof sscx_s, "%08X", (unsigned)s->sscx);
+    (void)snprintf(flags_s, sizeof flags_s, "%02X%s%s", (unsigned)s->flg1,
+                   (s->flg1 & 0x40u) != 0 ? " UPSS" : "",
+                   (s->flg1 & 0x20u) != 0 ? " INTRDR" : "");
+    f[0] = (field){"name", s->name, TUI_ACCENT};
+    f[1] = (field){"status", subsys_status(s),
+                   s->ssvt != 0 ? TUI_GOOD : TUI_META};
+    f[2] = (field){"type", subsys_type(s), TUI_PLAIN};
+    f[3] = (field){"ssct", ssct_s, TUI_PLAIN};
+    f[4] = (field){"ssvt", ssvt_s, TUI_PLAIN};
+    f[5] = (field){"sscx", sscx_s, TUI_PLAIN};
+    f[6] = (field){"flags", flags_s, TUI_META};
+    draw_fields(t, r, f, 7);
+}
+
 static void detail_pane(tui *t, const app *a, tui_rect r) {
     if (a->sec == SEC_STORAGE)
         overview_detail(t, a, r);
@@ -2869,6 +3038,8 @@ static void detail_pane(tui *t, const app *a, tui_rect r) {
         fs_detail(t, a, r);
     else if (a->sec == SEC_SPOOL)
         spool_detail(t, a, r);
+    else if (a->sec == SEC_SUBSYS)
+        subsys_detail(t, a, r);
     else
         log_detail(t, a, r);
 }
@@ -2893,7 +3064,42 @@ static void draw_overview(tui *t, app *a, tui_rect r) {
     }
 }
 
+/* One-line inline action bar at the top of the middle pane so every panel
+ * advertises its exact keys right where the user is looking. */
+static const char *panel_action_bar(const app *a) {
+    switch (a->sec) {
+    case SEC_JOBS:
+        return "Keys: [c]Cancel  [?]Spool DDs  [s/S]Sort  [/]Filter  [H]Help";
+    case SEC_SPOOL:
+        if (a->spool_lvl == 0)
+            return "Keys: [Enter/?/s]DDs  [h]Hold  [a]Rel  [c]Can  [p]Purge  [/]Filter";
+        return nullptr; /* lvl 1 & 2 draw their own job/DD header bar */
+    case SEC_PS:
+        return "Keys: [K]Kill(SIGTERM)  [X]Kill(SIGKILL)  [r]Refresh  [?]Help";
+    case SEC_LOG:
+        return "Keys: [/]Issue MVS cmd  [j/k/G]Scroll  [r]Poll  [?]Help";
+    case SEC_SUBSYS:
+        return "Keys: [/]Filter  [r]Refresh  [?]Help";
+    case SEC_PVT:
+        return "Keys: [s/S]Sort  [/]Filter  [t]Fold TCBs  [Enter]Detail  [?]Help";
+    case SEC_CSA:
+    case SEC_SQA:
+    case SEC_LSQA:
+        return "Keys: [s/S]Sort  [/]Filter  [Enter]Detail  [?]Help";
+    default:
+        return "Keys: [1-9]Panel  [TAB]Pane  [:]Cmd  [r]Refresh  [P]Pause  [?]Help";
+    }
+}
+
 static void draw_middle(tui *t, app *a, tui_rect r) {
+    const char *bar = panel_action_bar(a);
+
+    if (bar != nullptr && r.h >= 2) {
+        tui_fill(t, r.x, r.y, r.w, 1, ' ', TUI_BAR);
+        tui_printf(t, r.x, r.y, r.w, TUI_ACCENT, "%s", bar);
+        r.y++;
+        r.h--;
+    }
     if (a->sec == SEC_STORAGE)
         draw_overview(t, a, r);
     else if (a->sec <= SEC_PVT)
@@ -2908,6 +3114,8 @@ static void draw_middle(tui *t, app *a, tui_rect r) {
         draw_log(t, a, r);
     else if (a->sec == SEC_SPOOL)
         draw_spool(t, a, r);
+    else if (a->sec == SEC_SUBSYS)
+        draw_subsys(t, a, r);
     else
         draw_rows(t, a, r);
 }
@@ -2924,16 +3132,17 @@ typedef struct secrow {
 } secrow;
 
 /* A row's code comes from where it sits, not from the section: storage is
- * 1, its four areas are 1a..1d, and the flat sections follow with 2..7.
+ * 1, its four areas are 1a..1d, and the flat sections follow with 2..9.
  * The key handler walks this same list, so a code on screen is a code that
  * moves. */
 static int sec_rows(const app *a, secrow *rows, int max) {
     static const char *const flat[] = {
-        "system", "jobs", "paging", "processes", "file systems", "console",
-        "spool",
+        "system",    "addr spaces", "jobs",       "paging",
+        "processes", "file systems", "console",   "subsystems",
     };
     static const int flat_sec[] = {
-        SEC_SYSTEM, SEC_JOBS, SEC_PAGING, SEC_PS, SEC_FS, SEC_LOG, SEC_SPOOL,
+        SEC_SYSTEM, SEC_JOBS, SEC_SPOOL, SEC_PAGING,
+        SEC_PS,     SEC_FS,   SEC_LOG,   SEC_SUBSYS,
     };
     int n = 0, top = 0;
 
@@ -3075,17 +3284,20 @@ static void view(void *model, tui *t) {
         return;
     }
     body = pane_body(p.mid);
+    int mh = body.h > 1 ? body.h - 1 : 1;
+
     /* Every selection is clamped before the detail pane reads it. */
-    tui_viewport_clamp(&a->storage.vp, a->info[a->sub].nsub, body.h);
-    tui_viewport_clamp(&a->pvt_vp, a->npvt, body.h);
-    tui_viewport_clamp(&a->jobs.vp, a->job_rows, body.h);
-    tui_viewport_clamp(&a->pst.vp, a->ps.nproc, body.h);
-    tui_viewport_clamp(&a->fst.vp, a->fs.nfs, body.h);
-    tui_viewport_clamp(&a->log_vp, a->nlog, body.h);
-    tui_viewport_clamp(&a->sj_tbl.vp, a->jjobs.njob, body.h);
-    tui_viewport_clamp(&a->sdd_tbl.vp, a->jdds.ndd, body.h > 1 ? body.h - 1 : 1);
-    tui_viewport_clamp(&a->sp_vp, a->jspool.nline, body.h > 1 ? body.h - 1 : 1);
-    tui_viewport_clamp(&a->kv_vp, vrows(a), body.h);
+    tui_viewport_clamp(&a->storage.vp, a->info[a->sub].nsub, mh);
+    tui_viewport_clamp(&a->pvt_vp, a->npvt, mh);
+    tui_viewport_clamp(&a->jobs.vp, a->job_rows, mh);
+    tui_viewport_clamp(&a->pst.vp, a->ps.nproc, mh);
+    tui_viewport_clamp(&a->fst.vp, a->fs.nfs, mh);
+    tui_viewport_clamp(&a->log_vp, a->nlog, mh);
+    tui_viewport_clamp(&a->sj_tbl.vp, a->sj_rows, mh);
+    tui_viewport_clamp(&a->sdd_tbl.vp, a->jdds.ndd, mh);
+    tui_viewport_clamp(&a->sp_vp, a->jspool.nline, mh);
+    tui_viewport_clamp(&a->ss_tbl.vp, a->ss_rows, mh);
+    tui_viewport_clamp(&a->kv_vp, vrows(a), mh);
 
     box(t, p.left, "SECTIONS", a->pane == 0);
     draw_sections(t, a, pane_body(p.left));
@@ -3249,11 +3461,14 @@ static bool mouse_event(tui_app *ui, const tui_msg *m) {
         return false;
     a->pane = 1;
     body = pane_body(p.mid);
-    /* The tables draw a header row; the field lists do not. */
-    row = a->sec <= SEC_PVT || a->sec == SEC_JOBS || a->sec == SEC_PS ||
-                  a->sec == SEC_FS
-              ? 1
-              : 0;
+    /* Account for the 1-row inline action bar plus the table header row. */
+    row = panel_action_bar(a) != nullptr ? 1 : 0;
+    if (a->sec <= SEC_PVT || a->sec == SEC_JOBS || a->sec == SEC_PS ||
+        a->sec == SEC_FS || a->sec == SEC_SUBSYS ||
+        (a->sec == SEC_SPOOL && a->spool_lvl < 2))
+        row++;
+    if (a->sec == SEC_SPOOL && a->spool_lvl > 0)
+        row++;
     if (mo->y < body.y + row)
         return true;
     row = vp_of(a)->top + (mo->y - body.y - row);
@@ -3457,11 +3672,47 @@ static bool update(tui_app *ui, const tui_msg *m) {
         ps_ask_kill(a, SIGTERM);
         return true;
     }
+    if (m->key == 'X' && a->sec == SEC_PS) {
+        ps_ask_kill(a, SIGKILL);
+        return true;
+    }
+    /* Direct SDSF-style row keys on JOBS (SEC_SPOOL) and ADDR SPACES. */
+    if (a->sec == SEC_SPOOL && a->spool_lvl == 0) {
+        if (m->key == 'h') {
+            spool_ask_mod(a, CFM_JOB_HOLD, "hold");
+            return true;
+        }
+        if (m->key == 'a') {
+            spool_ask_mod(a, CFM_JOB_REL, "release");
+            return true;
+        }
+        if (m->key == 'c') {
+            spool_ask_mod(a, CFM_JOB_CAN, "cancel");
+            return true;
+        }
+        if (m->key == 'p') {
+            spool_ask_mod(a, CFM_JOB_PURGE, "purge");
+            return true;
+        }
+        if (m->key == 's') {
+            spool_open_dds(a);
+            return true;
+        }
+    }
+    if (a->sec == SEC_SPOOL && a->spool_lvl == 1 && m->key == 's') {
+        spool_open_file(a);
+        return true;
+    }
+    if (a->sec == SEC_JOBS && m->key == 'c') {
+        job_ask_cancel(a);
+        return true;
+    }
     if (m->key == 'o' && a->sec == SEC_JOBS) {
         job_open_spool_modal(a);
         return true;
     }
-    if ((m->key == TUI_KEY_ESC || m->key == TUI_KEY_DEL) &&
+    if ((m->key == TUI_KEY_ESC || m->key == TUI_KEY_DEL || m->key == '\b' ||
+         m->key == 127) &&
         a->sec == SEC_SPOOL && a->spool_lvl > 0) {
         a->spool_lvl--;
         return true;
@@ -3485,7 +3736,7 @@ static bool update(tui_app *ui, const tui_msg *m) {
         a->help = true;
         return true;
     }
-    if (m->key == 'p') {
+    if (m->key == 'P') {
         a->paused = !a->paused;
         return true;
     }
@@ -3497,6 +3748,8 @@ static bool update(tui_app *ui, const tui_msg *m) {
         collect(a);
         if (a->sec == SEC_JOBS || (a->sec == SEC_SPOOL && a->spool_lvl == 0))
             spool_refresh_jobs(a);
+        if (a->sec == SEC_SUBSYS)
+            subsys_refresh(a);
         return true;
     }
     if (m->key == '+' || m->key == '=') {
@@ -3531,11 +3784,13 @@ static bool update(tui_app *ui, const tui_msg *m) {
             a->pane = 0;
         return true;
     }
-    /* A menu code picks its row: a digit the top level, a letter one of
-     * the open group's areas (1a..1d).  The rows are the same table the
-     * pane draws, so the code cannot point at a section that is not on
-     * screen. */
-    if ((m->key >= '1' && m->key <= '9') || (m->key >= 'a' && m->key <= 'd')) {
+    /* A menu code picks its row: a digit the top level (and moves focus into
+     * its table), a letter one of the open storage group's areas (1a..1d)
+     * when STORAGE is open and focused so a..d never hijack row actions on
+     * other panels. */
+    if ((m->key >= '1' && m->key <= '9') ||
+        (m->key >= 'a' && m->key <= 'd' && a->sto_open &&
+         (a->pane == 0 || a->sec == SEC_STORAGE || a->sec <= SEC_PVT))) {
         secrow rows[SEC_COUNT + 1];
         int n = sec_rows(a, rows, SEC_COUNT + 1);
 
@@ -3547,6 +3802,8 @@ static bool update(tui_app *ui, const tui_msg *m) {
             if (hit) {
                 set_sec(a, rows[i].sec);
                 a->sec_vp.sel = i;
+                if (rows[i].sec != SEC_STORAGE)
+                    a->pane = 1;
                 return true;
             }
         }
