@@ -140,7 +140,6 @@ auth: ztop
 
 install: ztop
 	mkdir -p $(DESTDIR)$(SBINDIR)
-	rm -f $(DESTDIR)$(SBINDIR)/ztop
 	cp ztop $(DESTDIR)$(SBINDIR)/ztop
 	chmod 755 $(DESTDIR)$(SBINDIR)/ztop
 	extattr +ap $(DESTDIR)$(SBINDIR)/ztop
