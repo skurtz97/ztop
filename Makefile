@@ -7,8 +7,10 @@
 # ztop - what z/OS has where, for a systems programmer over ssh.
 #
 #   make            build ./ztop (z/OS)
+#   make libs       build reusable static libraries libzsys.a and libtui.a
 #   make auth       set APF and program-control attributes on ./ztop (z/OS)
 #   make install    install ztop to $(DESTDIR)$(SBINDIR) with auth bits (z/OS)
+#   make install-libs install libzsys.a, libtui.a, and headers to $(PREFIX)
 #   make check      run it against storage, system and jobs
 #   make test       parser and library under clang on Linux (sanitizers)
 #   make tidy       clang-tidy over what Linux can compile
@@ -43,16 +45,21 @@ LDFLAGS  = -Wl,'-bAC(1)'
 # so the checked-out ASCII source needs no chtag first.
 ASFLAGS  = -fno-integrated-as -Xpreprocessor -P
 
-# The library is compiled into the program rather than linked as an
-# archive: one binary, and the Linux build compiles the same sources for
-# the sanitizer run.
-SRC = src/ztop.c src/vsm.c src/sys.c src/uss.c src/mdb.c src/zmcs.c src/jes.c tui/tui.c
-OBJ = src/zvslist.o src/zmcs.o src/zssi.o
-HDR = src/vsm.h src/sys.h src/uss.h src/mdb.h src/zmcs.h src/jes.h src/zssi.h tui/tui.h
+# Reusable static libraries:
+#   libzsys.a -- z/OS system/storage/USS/JES2/EMCS collectors (no TUI)
+#   libtui.a  -- terminal UI toolkit (no z/OS dependency)
+AR = ar
+ZSYS_COBJ = src/vsm.o src/sys.o src/uss.o src/mdb.o src/zmcs.o src/jes.o
+ZSYS_AOBJ = src/zvslist.o src/zmcs_asm.o src/zssi.o
+ZSYS_HDR  = src/vsm.h src/sys.h src/uss.h src/mdb.h src/zmcs.h src/jes.h src/zssi.h
+TUI_OBJ   = tui/tui.o
+TUI_HDR   = tui/tui.h
 
-# Install destination (z/OS): sbin because the console (-c) needs APF.
-PREFIX   = /usr/local
-SBINDIR  = $(PREFIX)/sbin
+# Install destinations (z/OS): sbin because the console needs APF.
+PREFIX     = /usr/local
+SBINDIR    = $(PREFIX)/sbin
+LIBDIR     = $(PREFIX)/lib
+INCLUDEDIR = $(PREFIX)/include
 
 # What Linux can compile: no z/OS services, no terminal.
 TESTCC    = cc
@@ -80,8 +87,42 @@ tag:
 	@-chtag -t -c ISO8859-1 src/*.c src/*.h src/*.S src/*.s tui/*.c tui/*.h
 	@-chtag -t -c ISO8859-1 tui/Makefile tui/test_tui.c tui/demo.c
 
-ztop: $(SRC) $(OBJ) $(HDR)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $@ $(SRC) $(OBJ)
+ztop: src/ztop.o libzsys.a libtui.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/ztop.o libzsys.a libtui.a
+
+libs: libzsys.a libtui.a
+
+libzsys.a: $(ZSYS_COBJ) $(ZSYS_AOBJ)
+	rm -f $@
+	$(AR) rcs $@ $(ZSYS_COBJ) $(ZSYS_AOBJ)
+
+libtui.a: $(TUI_OBJ)
+	rm -f $@
+	$(AR) rcs $@ $(TUI_OBJ)
+
+src/ztop.o: src/ztop.c $(ZSYS_HDR) $(TUI_HDR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Isrc -c -o $@ src/ztop.c
+
+src/vsm.o: src/vsm.c src/vsm.h
+	$(CC) $(CFLAGS) -Isrc -c -o $@ src/vsm.c
+
+src/sys.o: src/sys.c src/sys.h
+	$(CC) $(CFLAGS) -Isrc -c -o $@ src/sys.c
+
+src/uss.o: src/uss.c src/uss.h
+	$(CC) $(CFLAGS) -Isrc -c -o $@ src/uss.c
+
+src/mdb.o: src/mdb.c src/mdb.h
+	$(CC) $(CFLAGS) -Isrc -c -o $@ src/mdb.c
+
+src/zmcs.o: src/zmcs.c src/zmcs.h
+	$(CC) $(CFLAGS) -Isrc -c -o $@ src/zmcs.c
+
+src/jes.o: src/jes.c src/jes.h src/zssi.h
+	$(CC) $(CFLAGS) -Isrc -c -o $@ src/jes.c
+
+tui/tui.o: tui/tui.c tui/tui.h
+	$(CC) $(CFLAGS) -Itui -c -o $@ tui/tui.c
 
 src/zvslist.o: src/zvslist.S
 	$(CC) $(CFLAGS) $(ASFLAGS) -c -o $@ src/zvslist.S
@@ -91,7 +132,7 @@ src/zvslist.o: src/zvslist.S
 # which hold a continuation character in column 72.  A macro call that
 # needs more than one line cannot survive it, and this stub has no
 # #ifdef to justify the preprocessor anyway.
-src/zmcs.o: src/zmcs.s
+src/zmcs_asm.o: src/zmcs.s
 	$(CC) $(CFLAGS) -fno-integrated-as -c -o $@ src/zmcs.s
 
 src/zssi.o: src/zssi.s
@@ -145,5 +186,12 @@ install: ztop
 	extattr +ap $(DESTDIR)$(SBINDIR)/ztop
 	ls -E $(DESTDIR)$(SBINDIR)/ztop
 
+install-libs: libs
+	mkdir -p $(DESTDIR)$(LIBDIR) $(DESTDIR)$(INCLUDEDIR)/zsys $(DESTDIR)$(INCLUDEDIR)/tui
+	cp libzsys.a $(DESTDIR)$(LIBDIR)/libzsys.a
+	cp libtui.a $(DESTDIR)$(LIBDIR)/libtui.a
+	cp $(ZSYS_HDR) $(DESTDIR)$(INCLUDEDIR)/zsys/
+	cp $(TUI_HDR) $(DESTDIR)$(INCLUDEDIR)/tui/
+
 clean:
-	rm -f ztop $(OBJ) tests/test_vsm tests/test_sys tests/test_mdb tests/test_jes tui/test_tui tui/demo
+	rm -f ztop libzsys.a libtui.a src/ztop.o $(ZSYS_COBJ) $(ZSYS_AOBJ) $(TUI_OBJ) tests/test_vsm tests/test_sys tests/test_mdb tests/test_jes tui/test_tui tui/demo

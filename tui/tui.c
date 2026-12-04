@@ -1408,3 +1408,32 @@ void tui_action_bar(tui *t, int x, int y, int w, const char *spec) {
         p++;
     }
 }
+
+void tui_grid_2x2(tui_rect r, tui_rect out[4]) {
+    tui_rect top, bot;
+    int th = r.h / 2;
+    int lw = r.w / 2;
+
+    tui_split_v(r, th, &top, &bot);
+    tui_split_h(top, lw, &out[0], &out[1]);
+    tui_split_h(bot, lw, &out[2], &out[3]);
+}
+
+void tui_kv(tui *t, tui_rect r, int row, int label_w, const char *label,
+            const char *value, tui_style val_st) {
+    int y = r.y + row;
+    int vw;
+
+    if (row < 0 || row >= r.h || r.w <= 2)
+        return;
+    if (label_w < 2)
+        label_w = 2;
+    if (label_w >= r.w - 2)
+        label_w = r.w - 2;
+    vw = r.w - label_w - 1;
+    tui_printf(t, r.x, y, label_w, TUI_META, "%-*.*s", label_w, label_w,
+               label != nullptr ? label : "");
+    if (vw > 0)
+        tui_printf(t, r.x + label_w + 1, y, vw, val_st, "%.*s", vw,
+                   value != nullptr ? value : "");
+}

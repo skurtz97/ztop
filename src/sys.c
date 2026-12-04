@@ -9,6 +9,7 @@
  */
 #include "sys.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -106,9 +107,48 @@ bool zipl_decode(uint32_t date, uint32_t hundredths, zipl *out) {
     return true;
 }
 
+bool zsys_parse_cpuid(const char *cpuid, char *serial, size_t serial_len,
+                      char *type, size_t type_len) {
+    if (serial_len > 0)
+        serial[0] = '\0';
+    if (type_len > 0)
+        type[0] = '\0';
+    if (cpuid == nullptr || strlen(cpuid) < 12)
+        return false;
+    if (serial_len >= 7) {
+        (void)memcpy(serial, cpuid + 2, 6);
+        serial[6] = '\0';
+    }
+    if (type_len >= 5) {
+        (void)memcpy(type, cpuid + 8, 4);
+        type[4] = '\0';
+    }
+    return true;
+}
+
+const char *zsys_model_name(const char *type) {
+    if (type == nullptr)
+        return "";
+    if (strcmp(type, "9175") == 0)
+        return "IBM z17";
+    if (strcmp(type, "3931") == 0 || strcmp(type, "3932") == 0)
+        return "IBM z16";
+    if (strcmp(type, "8561") == 0 || strcmp(type, "8562") == 0)
+        return "IBM z15";
+    if (strcmp(type, "3906") == 0 || strcmp(type, "3907") == 0)
+        return "IBM z14";
+    if (strcmp(type, "2964") == 0 || strcmp(type, "2965") == 0)
+        return "IBM z13";
+    if (strcmp(type, "2827") == 0 || strcmp(type, "2828") == 0)
+        return "IBM zEC12/zBC12";
+    if (strcmp(type, "1090") == 0 || strcmp(type, "1091") == 0)
+        return "IBM zPDT";
+    return "";
+}
+
 bool zsys_read(zsys *z) {
 #ifdef __MVS__
-    uintptr_t cvt, asvt;
+    uintptr_t cvt, asvt, ecvt, csd, rce, ipa, pccat, ucb;
     uint32_t maxu, entry;
     unsigned int i;
 
@@ -119,6 +159,16 @@ bool zsys_read(zsys *z) {
         return false;
 
     ebcdic(z->sysname, sizeof z->sysname, (const void *)(cvt + 0x154), 8);
+    if (cvt >= 0x28) {
+        uint16_t mdl;
+
+        ebcdic(z->prodn, sizeof z->prodn, (const void *)(cvt - 0x28), 8);
+        ebcdic(z->prodi, sizeof z->prodi, (const void *)(cvt - 0x20), 8);
+        mdl = rd16(cvt - 6);
+        if (mdl != 0)
+            (void)snprintf(z->cpu_type, sizeof z->cpu_type, "%04X",
+                           (unsigned)mdl);
+    }
     maxu = rd32(asvt + 0x204);
     z->slots = maxu > 0x10000 ? 0x10000 : maxu;
     for (i = 0; i < z->slots && z->njobs < ZJOB_MAX; i++) {
@@ -147,9 +197,97 @@ bool zsys_read(zsys *z) {
     z->cvt = (uint32_t)cvt;
     z->smca = (uint32_t)ptr31(rd32(cvt + 0xC4));
     z->real_k = rd32(cvt + 0x358);
-    if (z->smca != 0)
+    if (z->smca != 0) {
+        ebcdic(z->smfid, sizeof z->smfid,
+               (const void *)((uintptr_t)z->smca + 0x10), 4);
         z->ipl_ok = zipl_decode(rd32((uintptr_t)z->smca + 340),
                                 rd32((uintptr_t)z->smca + 336), &z->ipl);
+    }
+    ecvt = ptr31(rd32(cvt + 0x8C));
+    z->ecvt = (uint32_t)ecvt;
+    if (ecvt != 0) {
+        char pver[3], prel[3], pmod[3];
+
+        ebcdic(z->sysplex, sizeof z->sysplex, (const void *)(ecvt + 0x08), 8);
+        ebcdic(z->loadparm, sizeof z->loadparm, (const void *)(ecvt + 0xA0), 8);
+        ebcdic(z->clone, sizeof z->clone, (const void *)(ecvt + 0x108), 2);
+        ebcdic(z->hw_name, sizeof z->hw_name, (const void *)(ecvt + 0x150), 8);
+        ebcdic(z->lpar_name, sizeof z->lpar_name, (const void *)(ecvt + 0x158),
+               8);
+        ebcdic(z->vm_name, sizeof z->vm_name, (const void *)(ecvt + 0x160), 8);
+        ebcdic(z->prod_name, sizeof z->prod_name, (const void *)(ecvt + 0x1F0),
+               16);
+        ebcdic(pver, sizeof pver, (const void *)(ecvt + 0x200), 2);
+        ebcdic(prel, sizeof prel, (const void *)(ecvt + 0x202), 2);
+        ebcdic(pmod, sizeof pmod, (const void *)(ecvt + 0x204), 2);
+        if (pver[0] != '\0')
+            (void)snprintf(z->prod_ver, sizeof z->prod_ver, "%s.%s.%s", pver,
+                           prel[0] ? prel : "00", pmod[0] ? pmod : "00");
+        ipa = ptr31(rd32(ecvt + 0x188));
+        z->ipa = (uint32_t)ipa;
+        if (ipa != 0) {
+            char lp[9];
+
+            ebcdic(lp, sizeof lp, (const void *)(ipa + 0x10), 8);
+            if (lp[0] != '\0')
+                (void)snprintf(z->loadparm, sizeof z->loadparm, "%s", lp);
+            ebcdic(z->loadxx, sizeof z->loadxx, (const void *)(ipa + 0x14), 2);
+            ebcdic(z->nucid, sizeof z->nucid, (const void *)(ipa + 0x17), 1);
+            /* IPASCAT (+0xE0): SYSCAT card; master catalog DSN starts at +10 */
+            ebcdic(z->syscat, sizeof z->syscat, (const void *)(ipa + 0xE0 + 10),
+                   44);
+        }
+    }
+    csd = ptr31(rd32(cvt + 0x294));
+    z->csd = (uint32_t)csd;
+    if (csd != 0) {
+        uint16_t ol = rd16(csd + 0x0A);
+
+        if ((ol & 0x8000u) == 0)
+            z->cpus_online = ol;
+        z->lpar_num = *(const unsigned char *)(csd + 0xFC);
+    }
+    pccat = ptr31(rd32(cvt + 0x2FC));
+    z->pccat = (uint32_t)pccat;
+    if (pccat != 0) {
+        for (i = 0; i < 64; i++) {
+            uintptr_t pcca = ptr31(rd32(pccat + (uintptr_t)i * 4));
+
+            if (pcca != 0) {
+                char ser[7], typ[5];
+
+                ebcdic(z->cpu_id, sizeof z->cpu_id, (const void *)(pcca + 4),
+                       12);
+                if (zsys_parse_cpuid(z->cpu_id, ser, sizeof ser, typ,
+                                     sizeof typ)) {
+                    (void)snprintf(z->cpu_serial, sizeof z->cpu_serial, "%s",
+                                   ser);
+                    if (z->cpu_type[0] == '\0')
+                        (void)snprintf(z->cpu_type, sizeof z->cpu_type, "%s",
+                                       typ);
+                }
+                break;
+            }
+        }
+    }
+    rce = ptr31(rd32(cvt + 0x490));
+    z->rce = (uint32_t)rce;
+    if (rce != 0) {
+        uint32_t pool = rd32(rce + 0x04);
+        uint32_t afc = rd32(rce + 0x88);
+
+        if ((pool & 0x80000000u) == 0)
+            z->real_frames = pool;
+        if ((afc & 0x80000000u) == 0)
+            z->avail_frames = afc;
+    }
+    ucb = ptr31(rd32(cvt + 0x30));
+    if (ucb != 0) {
+        uint16_t chan = rd16(ucb + 0x04);
+
+        (void)snprintf(z->ipl_dev, sizeof z->ipl_dev, "%04X", (unsigned)chan);
+        ebcdic(z->ipl_vol, sizeof z->ipl_vol, (const void *)(ucb + 0x1C), 6);
+    }
     return true;
 #else
     (void)z;
