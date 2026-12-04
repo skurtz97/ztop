@@ -1152,9 +1152,9 @@ bool tui_input_key(tui_input *in, int key) {
         return true;
     }
     /* ASCII BS (8) / DEL (127), and EBCDIC DEL (0x07) / BS (0x16) on z/OS. */
-    if (key == '\b' || key == 8 || key == 127
+    if (key == '\b' || key == 127
 #ifdef __MVS__
-        || key == 0x07 || key == 0x16
+        || key == 8 || key == 0x07
 #endif
     ) {
         if (in->pos > 0) {
