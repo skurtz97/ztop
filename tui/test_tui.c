@@ -335,6 +335,28 @@ static void test_tick(void) {
     free(t.old);
 }
 
+static void test_grid_kv(void) {
+    tui t;
+    tui_rect g[4];
+
+    tui_grid_2x2((tui_rect){2, 4, 60, 20}, g);
+    CHECK(g[0].x == 2 && g[0].y == 4 && g[0].w == 30 && g[0].h == 10);
+    CHECK(g[1].x == 32 && g[1].y == 4 && g[1].w == 30 && g[1].h == 10);
+    CHECK(g[2].x == 2 && g[2].y == 14 && g[2].w == 30 && g[2].h == 10);
+    CHECK(g[3].x == 32 && g[3].y == 14 && g[3].w == 30 && g[3].h == 10);
+
+    memset(&t, 0, sizeof t);
+    CHECK(tui_alloc(&t, 40, 6));
+    tui_clear(&t);
+    tui_kv(&t, (tui_rect){0, 0, 30, 4}, 1, 10, "Addr Spaces", "79/500",
+           TUI_PLAIN);
+    /* Guaranteed space between label (width 10) and value (at col 11). */
+    CHECK(cell(&t, 10, 1) == ' ');
+    CHECK(cell(&t, 11, 1) == '7');
+    free(t.cur);
+    free(t.old);
+}
+
 int main(void) {
     test_buffer();
     test_viewport();
@@ -344,6 +366,7 @@ int main(void) {
     test_decode();
     test_scrollbar();
     test_widgets();
+    test_grid_kv();
     test_tick();
     (void)printf("test_tui: %s\n", fails == 0 ? "ok" : "FAILED");
     return fails != 0;
