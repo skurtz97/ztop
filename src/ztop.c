@@ -403,6 +403,7 @@ enum {
     SEC_LNKLST,
     SEC_SYM,
     SEC_USERS,
+    SEC_TCB,
     SEC_STORAGE, /* the group row: the four areas as one openable folder */
     SEC_COUNT
 };
@@ -410,14 +411,14 @@ static const char *const sec_names[SEC_COUNT] = {
     "CSA",          "SQA",        "LSQA",       "PVT",       "SYSTEM",
     "ADDR SPACES",  "PAGING",     "PROCESSES",  "FILE SYSTEMS", "CONSOLE",
     "JOBS",         "SUBSYSTEMS", "APF LIST",   "LINKLIST",  "SYMBOLS",
-    "ONLINE USERS", "STORAGE",
+    "ONLINE USERS", "TCB TREE",   "STORAGE",
 };
 /* The collector and the storage code predate the browser and switch on
  * tab and sub; the browser keeps those two derived from the section. */
 static const int sec_tab[SEC_COUNT] = {0, 0, 0, 0,  1,  2,  3,  4,  5,
-                                       6, 7, 8, 9, 10, 11, 12, 0};
+                                       6, 7, 8, 9, 10, 11, 12, 13, 0};
 static const int sec_sub[SEC_COUNT] = {0, 1, 2, 3, 0, 0, 0, 0, 0,
-                                       0, 0, 0, 0, 0, 0, 0, 0};
+                                       0, 0, 0, 0, 0, 0, 0, 0, 0};
 
 enum { MAX_ONLINE_USERS = 256 };
 
@@ -567,6 +568,12 @@ typedef struct app {
     int user_rows;
     bool have_users;
     tui_table user_tbl;
+    /* TCB tree (ASCB -> ASXB -> TCBLTC/TCBNTC) and PS process tree. */
+    ztcb_list tcbs;
+    bool have_tcbs;
+    tui_tree tcb_tree;
+    bool ps_tree_mode;
+    tui_tree ps_tree;
 } app;
 
 enum {
@@ -630,6 +637,9 @@ static void filter_syms(app *a);
 static void syms_refresh(app *a);
 static void filter_users(app *a);
 static void users_refresh(app *a);
+static void tcb_refresh(app *a);
+static void build_ps_tree(app *a);
+static const uss_proc *ps_selected_proc(const app *a);
 static bool panel_has_linecmds(const app *a);
 static void open_linecmd_modal(app *a);
 static void panel_default_action(app *a, int w, int h);
@@ -722,7 +732,7 @@ static tui_viewport *vp_of(app *a) {
     if (a->sec == SEC_JOBS)
         return &a->jobs.vp;
     if (a->sec == SEC_PS)
-        return &a->pst.vp;
+        return a->ps_tree_mode ? &a->ps_tree.vp : &a->pst.vp;
     if (a->sec == SEC_FS)
         return &a->fst.vp;
     if (a->sec == SEC_LOG)
@@ -744,6 +754,8 @@ static tui_viewport *vp_of(app *a) {
         return &a->sym_tbl.vp;
     if (a->sec == SEC_USERS)
         return &a->user_tbl.vp;
+    if (a->sec == SEC_TCB)
+        return &a->tcb_tree.vp;
     return &a->kv_vp;
 }
 
@@ -757,7 +769,7 @@ static int vrows(const app *a) {
     if (a->sec == SEC_JOBS)
         return a->job_rows;
     if (a->sec == SEC_PS)
-        return a->ps.nproc;
+        return a->ps_tree_mode ? a->ps_tree.nvis : a->ps.nproc;
     if (a->sec == SEC_FS)
         return a->fs.nfs;
     if (a->sec == SEC_LOG)
@@ -779,6 +791,8 @@ static int vrows(const app *a) {
         return a->sym_rows;
     if (a->sec == SEC_USERS)
         return a->user_rows;
+    if (a->sec == SEC_TCB)
+        return a->tcb_tree.nvis;
     if (a->sec == SEC_STORAGE)
         return 4;
     return build_rows(a, tmp, 16);
@@ -1089,9 +1103,10 @@ static void collect(app *a) {
                        "ASMVT is only available on z/OS");
     build_pvt(a);
     order_storage(a);
-    if (a->tab == 4)
+    if (a->tab == 4) {
         a->have_ps = uss_ps_read(&a->ps);
-    else if (a->tab == 5)
+        build_ps_tree(a);
+    } else if (a->tab == 5)
         a->have_fs = uss_fs_read(&a->fs);
     log_poll(a);
     for (i = 0; i < 4; i++)
@@ -1117,7 +1132,8 @@ enum {
     MB_SUBSYS = 1u << SEC_SUBSYS,
     MB_ROWACT = (1u << SEC_PS) | (1u << SEC_FS) | (1u << SEC_JOBS) |
                 (1u << SEC_SPOOL) | (1u << SEC_SUBSYS) | (1u << SEC_APF) |
-                (1u << SEC_LNKLST) | (1u << SEC_SYM) | (1u << SEC_USERS),
+                (1u << SEC_LNKLST) | (1u << SEC_SYM) | (1u << SEC_USERS) |
+                (1u << SEC_TCB),
     MB_DISPLAY = (1u << SEC_FS) | (1u << SEC_JOBS) | (1u << SEC_SPOOL) |
                  (1u << SEC_SUBSYS) | (1u << SEC_APF) | (1u << SEC_LNKLST) |
                  (1u << SEC_SYM) | (1u << SEC_USERS),
@@ -1151,6 +1167,8 @@ static const tui_binding keymap[] = {
     {"c", "cancel", "actions", (1u << SEC_JOBS) | (1u << SEC_USERS), false},
     {"i", "MVS display", "actions", MB_DISPLAY, false},
     {"K / X", "TERM / KILL", "actions", MB_PS, false},
+    {"T", "tree view", "actions", MB_PS | MB_FOLD, false},
+    {"Space/e/E", "toggle/expand", "actions", MB_PS | (1u << SEC_TCB), false},
     {"/", "MVS cmd", "actions", MB_LOG, true},
     /* the screen */
     {"P", "pause", "the screen", MB_ALL, false},
@@ -1845,9 +1863,10 @@ static void set_sec(app *a, int sec) {
     a->sub = sec_sub[sec];
     if (sec <= SEC_PVT)
         a->sto_open = true; /* a digit or a command reveals its group */
-    if (sec == SEC_PS)
+    if (sec == SEC_PS) {
         a->have_ps = uss_ps_read(&a->ps);
-    else if (sec == SEC_FS)
+        build_ps_tree(a);
+    } else if (sec == SEC_FS)
         a->have_fs = uss_fs_read(&a->fs);
     else if (sec == SEC_LOG) {
         if (!a->log_on)
@@ -1870,6 +1889,8 @@ static void set_sec(app *a, int sec) {
             syms_refresh(a);
     } else if (sec == SEC_USERS) {
         users_refresh(a);
+    } else if (sec == SEC_TCB) {
+        tcb_refresh(a);
     }
 }
 
@@ -1957,6 +1978,7 @@ static const command commands[] = {
     {"sym", "symbols", "", "static system symbols (SYMBT)", SEC_SYM},
     {"users", "who", "", "online TSO and USS users", SEC_USERS},
     {"tso", nullptr, "", "online TSO and USS users", SEC_USERS},
+    {"tcb", "tcbs", "", "TCB task tree (ASCB/ASXB)", SEC_TCB},
     {"sort", nullptr, "<column>", "sort this table", ACT_SORT},
     {"filter", nullptr, "<text>", "filter, empty clears", ACT_FILTER},
     {"interval", nullptr, "<seconds>", "refresh 1..60 s", ACT_INTERVAL},
@@ -2197,14 +2219,12 @@ static bool parse_sig(const char *arg, int *out) {
 }
 
 static void ps_ask_kill(app *a, int sig) {
-    const uss_proc *p;
+    const uss_proc *p = ps_selected_proc(a);
 
-    if (a->sec != SEC_PS || !a->have_ps || a->ps.nproc == 0 ||
-        a->pst.vp.sel < 0 || a->pst.vp.sel >= a->ps.nproc) {
+    if (a->sec != SEC_PS || p == nullptr) {
         (void)snprintf(a->note, sizeof a->note, "kill: select a process in PS");
         return;
     }
-    p = &a->ps.proc[a->pst.vp.sel];
     a->confirming = true;
     a->confirm_kind = CFM_KILL;
     a->confirm_pid = p->pid;
@@ -2835,9 +2855,146 @@ static void fs_cell(void *ctx, int row, int col, char *buf, size_t len) {
     }
 }
 
+static const uss_proc *ps_selected_proc(const app *a) {
+    if (!a->have_ps || a->ps.nproc == 0)
+        return nullptr;
+    if (a->ps_tree_mode) {
+        const tui_tree_node *nd = tui_tree_selected(&a->ps_tree);
+
+        if (nd == nullptr || nd->user_id < 0 || nd->user_id >= a->ps.nproc)
+            return nullptr;
+        return &a->ps.proc[nd->user_id];
+    }
+    if (a->pst.vp.sel < 0 || a->pst.vp.sel >= a->ps.nproc)
+        return nullptr;
+    return &a->ps.proc[a->pst.vp.sel];
+}
+
+static void ps_tree_add(app *a, int pi, int parent_node, int depth,
+                        bool *placed) {
+    const uss_proc *p;
+    int node_idx;
+
+    if (depth > 16 || a->ps_tree.count >= TUI_TREE_MAX || placed[pi])
+        return;
+    placed[pi] = true;
+    p = &a->ps.proc[pi];
+    node_idx = a->ps_tree.count++;
+    tui_tree_node *nd = &a->ps_tree.node[node_idx];
+
+    *nd = (tui_tree_node){
+        .parent = parent_node,
+        .depth = depth,
+        .expanded = true,
+        .style = p->st == 'R' ? TUI_GOOD : TUI_PLAIN,
+        .user_id = pi,
+    };
+    (void)snprintf(nd->label, sizeof nd->label, "%d %s", p->pid, p->cmd);
+    (void)snprintf(nd->meta, sizeof nd->meta, "uid=%d st=%c%s cpu=%lu.%02lus",
+                   p->uid, p->st, p->swapped ? "S" : "", p->cpu_ms / 1000,
+                   (p->cpu_ms % 1000) / 10);
+    for (int i = 0; i < a->ps.nproc; i++)
+        if (!placed[i] && a->ps.proc[i].ppid == p->pid &&
+            a->ps.proc[i].pid != p->pid)
+            ps_tree_add(a, i, node_idx, depth + 1, placed);
+}
+
+static void build_ps_tree(app *a) {
+    bool placed[USS_MAX_PS];
+
+    a->ps_tree.count = 0;
+    if (!a->have_ps || a->ps.nproc == 0) {
+        tui_tree_rebuild(&a->ps_tree);
+        return;
+    }
+    (void)memset(placed, 0, sizeof placed);
+    for (int i = 0; i < a->ps.nproc; i++) {
+        bool has_parent = false;
+
+        for (int j = 0; j < a->ps.nproc; j++) {
+            if (j != i && a->ps.proc[j].pid == a->ps.proc[i].ppid) {
+                has_parent = true;
+                break;
+            }
+        }
+        if (!has_parent)
+            ps_tree_add(a, i, -1, 0, placed);
+    }
+    for (int i = 0; i < a->ps.nproc; i++)
+        if (!placed[i])
+            ps_tree_add(a, i, -1, 0, placed);
+    tui_tree_rebuild(&a->ps_tree);
+}
+
+static void tcb_pvt_usage(const app *a, uint32_t tcb_addr, unsigned *nsub,
+                          uint64_t *used) {
+    *nsub = 0;
+    *used = 0;
+    if (!a->have[3])
+        return;
+    for (int i = 0; i < a->info[3].nsub; i++) {
+        if (a->info[3].sub[i].tcb == tcb_addr) {
+            (*nsub)++;
+            *used += a->info[3].sub[i].used;
+        }
+    }
+}
+
+static void tcb_refresh(app *a) {
+    a->have_tcbs = ztcb_read(&a->tcbs);
+    a->tcb_tree.count = 0;
+    if (a->have_tcbs) {
+        for (int i = 0; i < a->tcbs.ntcb && i < TUI_TREE_MAX; i++) {
+            const ztcb *tc = &a->tcbs.tcb[i];
+            tui_tree_node *nd = &a->tcb_tree.node[a->tcb_tree.count++];
+            unsigned nsub = 0;
+            uint64_t used = 0;
+            char ub[16];
+
+            tcb_pvt_usage(a, tc->addr, &nsub, &used);
+            human(used, ub, sizeof ub);
+            *nd = (tui_tree_node){
+                .parent = tc->parent,
+                .depth = tc->depth,
+                .expanded = true,
+                .style = tc->current               ? TUI_ACCENT
+                         : (tc->flgs1 & 0x80u) != 0 ? TUI_BAD
+                                                    : TUI_GOOD,
+                .user_id = i,
+            };
+            (void)snprintf(nd->label, sizeof nd->label, "%08X %s%s",
+                           (unsigned)tc->addr,
+                           tc->prog[0] != '\0' ? tc->prog : "(system)",
+                           tc->current ? " *" : "");
+            if (nsub > 0)
+                (void)snprintf(nd->meta, sizeof nd->meta,
+                               "key=%u rb=%08X pvt=%s (%u sp)",
+                               (unsigned)tc->key, (unsigned)tc->rb, ub, nsub);
+            else
+                (void)snprintf(nd->meta, sizeof nd->meta, "key=%u rb=%08X",
+                               (unsigned)tc->key, (unsigned)tc->rb);
+        }
+    }
+    tui_tree_rebuild(&a->tcb_tree);
+}
+
+static void draw_tcb(tui *t, app *a, tui_rect r) {
+    if (!a->have_tcbs) {
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "TCB tree: z/OS only");
+        return;
+    }
+    tui_viewport_clamp(&a->tcb_tree.vp, a->tcb_tree.nvis, r.h);
+    tui_tree_draw(t, r, &a->tcb_tree);
+}
+
 static void draw_ps(tui *t, app *a, tui_rect r) {
     if (!a->have_ps) {
         tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s", a->ps.err);
+        return;
+    }
+    if (a->ps_tree_mode) {
+        tui_viewport_clamp(&a->ps_tree.vp, a->ps_tree.nvis, r.h);
+        tui_tree_draw(t, r, &a->ps_tree);
         return;
     }
     tui_table_draw(t, r, &a->pst, a->ps.nproc, ps_cell, nullptr, a);
@@ -3213,16 +3370,15 @@ static void job_detail(tui *t, const app *a, tui_rect r) {
 }
 
 static void ps_detail(tui *t, const app *a, tui_rect r) {
-    const uss_proc *p;
+    const uss_proc *p = ps_selected_proc(a);
     char pid[16], ppid[16], uid[16], st[16], cpu[24];
     field f[8];
 
-    if (!a->have_ps || a->ps.nproc == 0) {
+    if (p == nullptr) {
         tui_printf(t, r.x, r.y, r.w, a->have_ps ? TUI_META : TUI_BAD, "%s",
                    a->have_ps ? "no process" : a->ps.err);
         return;
     }
-    p = &a->ps.proc[a->pst.vp.sel];
     (void)snprintf(pid, sizeof pid, "%d", p->pid);
     (void)snprintf(ppid, sizeof ppid, "%d", p->ppid);
     (void)snprintf(uid, sizeof uid, "%d", p->uid);
@@ -3235,6 +3391,43 @@ static void ps_detail(tui *t, const app *a, tui_rect r) {
     f[4] = (field){"state", st, TUI_PLAIN};
     f[5] = (field){"cpu", cpu, TUI_PLAIN};
     f[6] = (field){"tty", p->tty[0] != '\0' ? p->tty : "-", TUI_PLAIN};
+    draw_fields(t, r, f, 7);
+}
+
+static void tcb_detail(tui *t, const app *a, tui_rect r) {
+    const tui_tree_node *nd = tui_tree_selected(&a->tcb_tree);
+    const ztcb *tc;
+    char addr_s[24], otc_s[16], rb_s[16], key_s[16], flg_s[32], pvt_s[32];
+    unsigned nsub = 0;
+    uint64_t used = 0;
+    char ub[16];
+    field f[7];
+
+    if (!a->have_tcbs || nd == nullptr || nd->user_id < 0 ||
+        nd->user_id >= a->tcbs.ntcb) {
+        tui_printf(t, r.x, r.y, r.w, a->have_tcbs ? TUI_META : TUI_BAD, "%s",
+                   a->have_tcbs ? "no TCB selected" : "z/OS only");
+        return;
+    }
+    tc = &a->tcbs.tcb[nd->user_id];
+    tcb_pvt_usage(a, tc->addr, &nsub, &used);
+    human(used, ub, sizeof ub);
+    (void)snprintf(addr_s, sizeof addr_s, "%08X%s", (unsigned)tc->addr,
+                   tc->current ? " (PSATOLD)" : "");
+    (void)snprintf(otc_s, sizeof otc_s, "%08X", (unsigned)tc->parent_addr);
+    (void)snprintf(rb_s, sizeof rb_s, "%08X", (unsigned)tc->rb);
+    (void)snprintf(key_s, sizeof key_s, "%u", (unsigned)tc->key);
+    (void)snprintf(flg_s, sizeof flg_s, "%02X%s%s", (unsigned)tc->flgs1,
+                   (tc->flgs1 & 0x80u) != 0 ? " ABEND" : "",
+                   (tc->flgs1 & 0x20u) != 0 ? " NONDISP" : "");
+    (void)snprintf(pvt_s, sizeof pvt_s, "%s (%u subpools)", ub, nsub);
+    f[0] = (field){"program", tc->prog[0] ? tc->prog : "(system)", TUI_ACCENT};
+    f[1] = (field){"tcb", addr_s, TUI_GOOD};
+    f[2] = (field){"parent", otc_s, TUI_PLAIN};
+    f[3] = (field){"active rb", rb_s, TUI_PLAIN};
+    f[4] = (field){"key", key_s, TUI_PLAIN};
+    f[5] = (field){"flags1", flg_s, TUI_META};
+    f[6] = (field){"pvt owned", pvt_s, nsub > 0 ? TUI_ACCENT : TUI_META};
     draw_fields(t, r, f, 7);
 }
 
@@ -3924,6 +4117,7 @@ static bool panel_has_linecmds(const app *a) {
     case SEC_SYM:
     case SEC_PS:
     case SEC_FS:
+    case SEC_TCB:
         return true;
     case SEC_SPOOL:
         return a->spool_lvl < 2;
@@ -3958,7 +4152,8 @@ static int linecmd_list(const app *a, linecmd_item *out, int max) {
         if (n < max) out[n++] = (linecmd_item){'c', "Cancel/Term", "Cancel TSO user or SIGTERM USS"};
     } else if (a->sec == SEC_SUBSYS) {
         if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full SSCT/SSVT detail modal"};
-        if (n < max) out[n++] = (linecmd_item){'i', "Display", "Issue MVS D SSI,SUB=<name>,ALL"};
+        if (n < max) out[n++] = (linecmd_item){'i', "Display All", "Issue MVS D SSI,ALL,SUB=<name>"};
+        if (n < max) out[n++] = (linecmd_item){'l', "Display List", "Issue MVS D SSI,LIST,SUB=<name>"};
     } else if (a->sec == SEC_APF) {
         if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full APF library & LNKLST check"};
         if (n < max) out[n++] = (linecmd_item){'i', "Display", "Issue MVS D PROG,APF,DSNAME=..."};
@@ -3975,6 +4170,10 @@ static int linecmd_list(const app *a, linecmd_item *out, int max) {
     } else if (a->sec == SEC_FS) {
         if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full filesystem detail modal"};
         if (n < max) out[n++] = (linecmd_item){'i', "Display", "Issue MVS D OMVS,F,N=<fsname>"};
+    } else if (a->sec == SEC_TCB) {
+        if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full TCB & PVT storage modal"};
+        if (n < max) out[n++] = (linecmd_item){'e', "Expand All", "Expand all TCB branches"};
+        if (n < max) out[n++] = (linecmd_item){'E', "Collapse All", "Collapse all TCB branches"};
     }
     return n;
 }
@@ -4015,12 +4214,19 @@ static void selected_item_label(const app *a, char *buf, size_t len) {
                a->sym_tbl.vp.sel < a->sym_rows) {
         (void)snprintf(buf, len, "%s",
                        a->syms.sym[a->sym_order[a->sym_tbl.vp.sel]].name);
-    } else if (a->sec == SEC_PS && a->ps.nproc > 0 &&
-               a->pst.vp.sel < a->ps.nproc) {
-        (void)snprintf(buf, len, "PID %d", a->ps.proc[a->pst.vp.sel].pid);
+    } else if (a->sec == SEC_PS) {
+        const uss_proc *p = ps_selected_proc(a);
+
+        if (p != nullptr)
+            (void)snprintf(buf, len, "PID %d", p->pid);
     } else if (a->sec == SEC_FS && a->fs.nfs > 0 &&
                a->fst.vp.sel < a->fs.nfs) {
         (void)snprintf(buf, len, "%s", a->fs.fs[a->fst.vp.sel].mount);
+    } else if (a->sec == SEC_TCB) {
+        const tui_tree_node *nd = tui_tree_selected(&a->tcb_tree);
+
+        if (nd != nullptr)
+            (void)snprintf(buf, len, "%s", nd->label);
     }
 }
 
@@ -4112,7 +4318,12 @@ static void exec_linecmd(app *a, char key) {
     } else if (a->sec == SEC_SUBSYS) {
         if ((key == 'i' || key == 'I') && a->ss_rows > 0 &&
             a->ss_tbl.vp.sel < a->ss_rows) {
-            (void)snprintf(mvs, sizeof mvs, "D SSI,SUB=%s,ALL",
+            (void)snprintf(mvs, sizeof mvs, "D SSI,ALL,SUB=%s",
+                           a->subsys.sub[a->ss_order[a->ss_tbl.vp.sel]].name);
+            console_display_cmd(a, mvs);
+        } else if ((key == 'l' || key == 'L') && a->ss_rows > 0 &&
+                   a->ss_tbl.vp.sel < a->ss_rows) {
+            (void)snprintf(mvs, sizeof mvs, "D SSI,LIST,SUB=%s",
                            a->subsys.sub[a->ss_order[a->ss_tbl.vp.sel]].name);
             console_display_cmd(a, mvs);
         }
@@ -4142,6 +4353,9 @@ static void exec_linecmd(app *a, char key) {
                            a->fs.fs[a->fst.vp.sel].fsname);
             console_display_cmd(a, mvs);
         }
+    } else if (a->sec == SEC_TCB) {
+        if (key == 'e' || key == 'E')
+            (void)tui_tree_key(&a->tcb_tree, key, 20);
     }
 }
 
@@ -4293,6 +4507,8 @@ static void draw_detail_modal(tui *t, const app *a) {
         ps_detail(t, a, body);
     else if (a->sec == SEC_FS)
         fs_detail(t, a, body);
+    else if (a->sec == SEC_TCB)
+        tcb_detail(t, a, body);
 }
 
 static void detail_pane(tui *t, const app *a, tui_rect r) {
@@ -4322,6 +4538,8 @@ static void detail_pane(tui *t, const app *a, tui_rect r) {
         sym_detail(t, a, r);
     else if (a->sec == SEC_USERS)
         user_detail(t, a, r);
+    else if (a->sec == SEC_TCB)
+        tcb_detail(t, a, r);
     else
         log_detail(t, a, r);
 }
@@ -4359,7 +4577,11 @@ static const char *panel_action_bar(const app *a) {
     case SEC_USERS:
         return "Keys: [Enter/s]Detail  [x]Line Cmds  [i]Display  [c]Cancel  [/]Filter  [r]Refresh";
     case SEC_PS:
-        return "Keys: [Enter/s]Detail  [x]Line Cmds  [K]SIGTERM  [X]SIGKILL  [r]Refresh";
+        return a->ps_tree_mode
+                   ? "Keys: [Enter/s]Detail  [T]Flat  [Space/e/E]Tree  [x]Line Cmds  [K]TERM  [X]KILL"
+                   : "Keys: [Enter/s]Detail  [T]Tree  [x]Line Cmds  [K]SIGTERM  [X]SIGKILL  [r]Refresh";
+    case SEC_TCB:
+        return "Keys: [Enter/s]Detail  [Space/Left/Right]Branch  [e/E]Exp/Col  [x]Line Cmds  [r]Refresh";
     case SEC_FS:
         return "Keys: [Enter/s]Detail  [x]Line Cmds  [i]D OMVS  [r]Refresh  [?]Help";
     case SEC_LOG:
@@ -4370,7 +4592,7 @@ static const char *panel_action_bar(const app *a) {
     case SEC_SYM:
         return "Keys: [Enter/s]Detail  [x]Line Cmds  [i]MVS Display  [/]Filter  [r]Refresh";
     case SEC_PVT:
-        return "Keys: [s/S]Sort  [/]Filter  [t]Fold TCBs  [Enter]Detail  [?]Help";
+        return "Keys: [s/S]Sort  [/]Filter  [t]Fold TCBs  [T]TCB Tree  [Enter]Detail  [?]Help";
     case SEC_CSA:
     case SEC_SQA:
     case SEC_LSQA:
@@ -4412,6 +4634,8 @@ static void draw_middle(tui *t, app *a, tui_rect r) {
         draw_syms(t, a, r);
     else if (a->sec == SEC_USERS)
         draw_users(t, a, r);
+    else if (a->sec == SEC_TCB)
+        draw_tcb(t, a, r);
     else if (a->sec == SEC_SYSTEM)
         draw_system_dashboard(t, a, r);
     else
@@ -4437,12 +4661,14 @@ static int sec_rows(const app *a, secrow *rows, int max) {
     static const char *const flat[] = {
         "system",       "addr spaces", "jobs",       "console",
         "online users", "subsystems",  "apf list",   "linklist",
-        "symbols",      "processes",   "file systems","paging",
+        "symbols",      "tcb tree",    "processes",  "file systems",
+        "paging",
     };
     static const int flat_sec[] = {
         SEC_SYSTEM, SEC_JOBS,   SEC_SPOOL,  SEC_LOG,
         SEC_USERS,  SEC_SUBSYS, SEC_APF,    SEC_LNKLST,
-        SEC_SYM,    SEC_PS,     SEC_FS,     SEC_PAGING,
+        SEC_SYM,    SEC_TCB,    SEC_PS,     SEC_FS,
+        SEC_PAGING,
     };
     int n = 0, top = 0;
 
@@ -4785,7 +5011,8 @@ static bool mouse_event(tui_app *ui, const tui_msg *m) {
     body = pane_body(p.mid);
     /* Account for the 1-row inline action bar plus the table header row. */
     row = panel_action_bar(a) != nullptr ? 1 : 0;
-    if (a->sec <= SEC_PVT || a->sec == SEC_JOBS || a->sec == SEC_PS ||
+    if (a->sec <= SEC_PVT || a->sec == SEC_JOBS ||
+        (a->sec == SEC_PS && !a->ps_tree_mode) ||
         a->sec == SEC_FS || a->sec == SEC_SUBSYS || a->sec == SEC_APF ||
         a->sec == SEC_LNKLST || a->sec == SEC_SYM || a->sec == SEC_USERS ||
         (a->sec == SEC_SPOOL && a->spool_lvl < 2))
@@ -5142,6 +5369,17 @@ static bool update(tui_app *ui, const tui_msg *m) {
         a->pvt_fold = !a->pvt_fold;
         return true;
     }
+    if (m->key == 'T' && a->sec == SEC_PVT) {
+        set_sec(a, SEC_TCB);
+        a->pane = 1;
+        return true;
+    }
+    if (m->key == 'T' && a->sec == SEC_PS) {
+        a->ps_tree_mode = !a->ps_tree_mode;
+        if (a->ps_tree_mode)
+            build_ps_tree(a);
+        return true;
+    }
     if (m->key == 'r') {
         collect(a);
         if (a->sec == SEC_JOBS || (a->sec == SEC_SPOOL && a->spool_lvl == 0))
@@ -5156,6 +5394,8 @@ static bool update(tui_app *ui, const tui_msg *m) {
             syms_refresh(a);
         if (a->sec == SEC_USERS)
             users_refresh(a);
+        if (a->sec == SEC_TCB)
+            tcb_refresh(a);
         return true;
     }
     if (m->key == '+' || m->key == '=') {
@@ -5174,6 +5414,15 @@ static bool update(tui_app *ui, const tui_msg *m) {
     if (m->key == TUI_KEY_TAB || m->key == TUI_KEY_BACKTAB) {
         a->pane = !a->pane;
         return true;
+    }
+    if (a->pane == 1 && (m->key == TUI_KEY_LEFT || m->key == TUI_KEY_RIGHT)) {
+        int th = pane_body(panes_of(m->w, m->h).mid).h;
+
+        if (a->sec == SEC_TCB && tui_tree_key(&a->tcb_tree, m->key, th))
+            return true;
+        if (a->sec == SEC_PS && a->ps_tree_mode &&
+            tui_tree_key(&a->ps_tree, m->key, th))
+            return true;
     }
     if (m->key == TUI_KEY_RIGHT) {
         if (a->pane == 0 && a->sec == SEC_STORAGE)
@@ -5248,8 +5497,13 @@ static bool update(tui_app *ui, const tui_msg *m) {
     height = pane_body(panes_of(m->w, m->h).mid).h;
     if (height < 1)
         height = 1;
-    if (a->pane == 1)
+    if (a->pane == 1) {
+        if (a->sec == SEC_TCB)
+            return tui_tree_key(&a->tcb_tree, m->key, height);
+        if (a->sec == SEC_PS && a->ps_tree_mode)
+            return tui_tree_key(&a->ps_tree, m->key, height);
         return tui_viewport_key(vp_of(a), m->key, vrows(a), height);
+    }
     return false;
 }
 

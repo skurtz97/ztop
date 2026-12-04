@@ -20,6 +20,7 @@ enum {
     ZLNKLST_MAX = 256,
     ZSYM_MAX = 256,
     ZAPF_MAX = 512,
+    ZTCB_MAX = 128,
 };
 
 /** @brief One address space. */
@@ -192,5 +193,27 @@ typedef struct zapf_list {
 } zapf_list;
 
 bool zapf_parse(const unsigned char *ans, size_t len, zapf_list *out);
+
+/** @brief One Task Control Block (IKJTCB) in the current address space tree. */
+typedef struct ztcb {
+    uint32_t addr;        /**< 31-bit TCB address */
+    uint32_t parent_addr; /**< TCBOTC (+0x84) */
+    uint32_t rb;          /**< TCBRBP (+0x00) */
+    int parent;           /**< parent index in ztcb_list.tcb[], or -1 */
+    int depth;            /**< nesting depth (0 = root) */
+    unsigned char key;    /**< storage protect key (0..15) */
+    unsigned char flgs1;  /**< TCBFLGS1 (+0x1D) */
+    bool current;         /**< matches PSATOLD (0x21C) */
+    char prog[9];         /**< active PRB CDE CDNAME (+0x08) if available */
+} ztcb;
+
+typedef struct ztcb_list {
+    ztcb tcb[ZTCB_MAX];
+    int ntcb;
+    bool truncated;
+} ztcb_list;
+
+/** @brief Walk ASCB -> ASXB -> ASXBFTCB -> TCBLTC/TCBNTC in problem state. */
+bool ztcb_read(ztcb_list *out);
 
 #endif

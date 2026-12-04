@@ -1713,3 +1713,186 @@ void tui_kv(tui *t, tui_rect r, int row, int label_w, const char *label,
         tui_printf(t, r.x + label_w + 1, y, vw, val_st, "%.*s", vw,
                    value != nullptr ? value : "");
 }
+
+/* ---- collapsible tree widget ----------------------------------------- */
+
+static bool tree_ancestors_expanded(const tui_tree *tr, int idx) {
+    int p = tr->node[idx].parent;
+    int guard = 0;
+
+    while (p >= 0 && p < tr->count && guard++ < TUI_TREE_MAX) {
+        if (!tr->node[p].expanded)
+            return false;
+        p = tr->node[p].parent;
+    }
+    return true;
+}
+
+void tui_tree_rebuild(tui_tree *tr) {
+    tr->nvis = 0;
+    for (int i = 0; i < tr->count; i++)
+        tr->node[i].has_children = false;
+    for (int i = 0; i < tr->count; i++) {
+        int p = tr->node[i].parent;
+
+        if (p >= 0 && p < tr->count)
+            tr->node[p].has_children = true;
+    }
+    for (int i = 0; i < tr->count; i++)
+        if (tree_ancestors_expanded(tr, i))
+            tr->vis[tr->nvis++] = i;
+    if (tr->vp.sel >= tr->nvis)
+        tr->vp.sel = tr->nvis > 0 ? tr->nvis - 1 : 0;
+    if (tr->vp.sel < 0)
+        tr->vp.sel = 0;
+}
+
+const tui_tree_node *tui_tree_selected(const tui_tree *tr) {
+    if (tr->nvis <= 0 || tr->vp.sel < 0 || tr->vp.sel >= tr->nvis)
+        return nullptr;
+    return &tr->node[tr->vis[tr->vp.sel]];
+}
+
+static bool tree_has_next_sibling(const tui_tree *tr, int idx) {
+    int p = tr->node[idx].parent;
+
+    for (int j = idx + 1; j < tr->count; j++) {
+        if (tr->node[j].parent == p)
+            return true;
+        if (tr->node[j].depth < tr->node[idx].depth)
+            break;
+    }
+    return false;
+}
+
+void tui_tree_draw(tui *t, tui_rect r, const tui_tree *tr) {
+    if (r.w <= 0 || r.h <= 0)
+        return;
+    for (int i = 0; i < r.h && tr->vp.top + i < tr->nvis; i++) {
+        int v = tr->vp.top + i;
+        int idx = tr->vis[v];
+        const tui_tree_node *nd = &tr->node[idx];
+        bool on = v == tr->vp.sel;
+        int y = r.y + i;
+        char prefix[96];
+        int plen = 0;
+        int anc[16];
+        int na = 0;
+
+        if (on)
+            tui_fill(t, r.x, y, r.w, 1, ' ', TUI_TAB_ON);
+        else if ((v & 1) != 0)
+            tui_fill(t, r.x, y, r.w, 1, ' ', TUI_STYLE(253, TUI_ZEBRA_BG, 0));
+
+        /* Build ancestor list from root down to parent for vertical guides. */
+        {
+            int cur = nd->parent;
+
+            while (cur >= 0 && cur < tr->count && na < 16) {
+                anc[na++] = cur;
+                cur = tr->node[cur].parent;
+            }
+        }
+        for (int k = na - 1; k >= 1 && plen + 3 < (int)sizeof prefix; k--) {
+            bool more = tree_has_next_sibling(tr, anc[k]);
+
+            prefix[plen++] = more ? '|' : ' ';
+            prefix[plen++] = ' ';
+            prefix[plen++] = ' ';
+        }
+        if (nd->depth > 0 && plen + 3 < (int)sizeof prefix) {
+            bool more = tree_has_next_sibling(tr, idx);
+
+            prefix[plen++] = more ? '|' : '`';
+            prefix[plen++] = '-';
+            prefix[plen++] = ' ';
+        }
+        prefix[plen] = '\0';
+
+        const char *glyph = nd->has_children ? (nd->expanded ? "[-] " : "[+] ")
+                                             : " -  ";
+        int x = r.x;
+        int rem = r.w;
+
+        if (plen > 0 && rem > 0) {
+            int n = plen < rem ? plen : rem;
+
+            tui_put(t, x, y, prefix, n, on ? TUI_TAB_ON : TUI_FRAME);
+            x += n;
+            rem -= n;
+        }
+        if (rem > 0) {
+            int n = 4 < rem ? 4 : rem;
+
+            tui_put(t, x, y, glyph, n,
+                    on ? TUI_TAB_ON : (nd->has_children ? TUI_ACCENT : TUI_META));
+            x += n;
+            rem -= n;
+        }
+        if (rem > 0) {
+            int ll = (int)strlen(nd->label);
+            int n = ll < rem ? ll : rem;
+
+            tui_put(t, x, y, nd->label, n, on ? TUI_TAB_ON : nd->style);
+            x += n;
+            rem -= n;
+        }
+        if (rem > 2 && nd->meta[0] != '\0') {
+            tui_printf(t, x + 2, y, rem - 2, on ? TUI_TAB_ON : TUI_META, "%s",
+                       nd->meta);
+        }
+    }
+}
+
+bool tui_tree_key(tui_tree *tr, int key, int height) {
+    if (tr->nvis <= 0)
+        return false;
+    if (key == 'e' || key == 'E') {
+        bool exp = key == 'e';
+
+        for (int i = 0; i < tr->count; i++)
+            tr->node[i].expanded = exp;
+        tui_tree_rebuild(tr);
+        tui_viewport_clamp(&tr->vp, tr->nvis, height);
+        return true;
+    }
+    if (key == ' ' || key == TUI_KEY_RIGHT || key == 'l') {
+        int idx = tr->vis[tr->vp.sel];
+
+        if (tr->node[idx].has_children) {
+            if (key == ' ')
+                tr->node[idx].expanded = !tr->node[idx].expanded;
+            else if (!tr->node[idx].expanded)
+                tr->node[idx].expanded = true;
+            else if (tr->vp.sel + 1 < tr->nvis)
+                tr->vp.sel++;
+            tui_tree_rebuild(tr);
+            tui_viewport_clamp(&tr->vp, tr->nvis, height);
+            return true;
+        }
+        return false;
+    }
+    if (key == TUI_KEY_LEFT || key == 'h') {
+        int idx = tr->vis[tr->vp.sel];
+
+        if (tr->node[idx].has_children && tr->node[idx].expanded) {
+            tr->node[idx].expanded = false;
+            tui_tree_rebuild(tr);
+            tui_viewport_clamp(&tr->vp, tr->nvis, height);
+            return true;
+        }
+        if (tr->node[idx].parent >= 0) {
+            int p = tr->node[idx].parent;
+
+            for (int v = 0; v < tr->nvis; v++)
+                if (tr->vis[v] == p) {
+                    tr->vp.sel = v;
+                    break;
+                }
+            tui_viewport_clamp(&tr->vp, tr->nvis, height);
+            return true;
+        }
+        return false;
+    }
+    return tui_viewport_key(&tr->vp, key, tr->nvis, height);
+}
