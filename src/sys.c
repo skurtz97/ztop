@@ -7,7 +7,7 @@
  * ASVT/ASCB chain below it.  Everything else (host name, release) comes
  * from the C library, so the structure is the same on any host.
  */
-#include "sys.h"
+#include "zsys.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -144,6 +144,19 @@ const char *zsys_model_name(const char *type) {
     if (strcmp(type, "1090") == 0 || strcmp(type, "1091") == 0)
         return "IBM zPDT";
     return "";
+}
+
+void zsys_get_caps(zsys_caps *out) {
+    if (out == nullptr)
+        return;
+    out->version = ZSYS_VERSION_STR;
+#ifdef __MVS__
+    out->is_zos = true;
+    out->has_cvt = ptr31(rd32(0x10)) != 0;
+#else
+    out->is_zos = false;
+    out->has_cvt = false;
+#endif
 }
 
 bool zsys_read(zsys *z) {

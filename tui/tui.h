@@ -19,6 +19,11 @@
 #include <stddef.h>
 #include <termios.h>
 
+#define TUI_VERSION_MAJOR 0
+#define TUI_VERSION_MINOR 5
+#define TUI_VERSION_PATCH 0
+#define TUI_VERSION_STR "0.5.0"
+
 /* The library is C, but a C++ program may include this header. */
 #ifdef __cplusplus
 extern "C" {
@@ -124,6 +129,48 @@ typedef struct tui_mouse {
     bool release;
 } tui_mouse;
 
+/** @brief Customizable color/style palette for widgets. */
+typedef struct tui_theme {
+    tui_style plain;
+    tui_style title;
+    tui_style frame;
+    tui_style label;
+    tui_style good;
+    tui_style warn;
+    tui_style bad;
+    tui_style tab_on;
+    tui_style tab_off;
+    tui_style accent;
+    tui_style meta;
+    tui_style keycap;
+    tui_style badge;
+    tui_style bar;
+    unsigned char sel_bg;
+    unsigned char zebra_bg;
+} tui_theme;
+
+/** Special fd value for tui_opts.fd_in to disable terminal input. */
+enum { TUI_FD_DEFAULT = -1, TUI_FD_NONE = -2 };
+
+/** @brief Program options for tui_open_opts() (Bubble Tea style). */
+typedef struct tui_opts {
+    bool alt_screen;    /**< true = fullscreen alt buffer; false = inline */
+    bool mouse;         /**< enable SGR 1000+1006 mouse tracking */
+    bool hide_cursor;   /**< hide cursor while active */
+    bool catch_signals; /**< install SIGWINCH/SIGINT/SIGTERM handlers */
+    bool clear_on_exit; /**< inline mode: erase rendered region on close */
+    int inline_h;       /**< inline mode height in rows (0 = 8 default) */
+    int fd_in;          /**< input fd (TUI_FD_DEFAULT=stdin, TUI_FD_NONE=off) */
+    int fd_out;         /**< output fd (TUI_FD_DEFAULT=stdout) */
+} tui_opts;
+
+/** @brief Bubble Tea style default options (inline, non-fullscreen). */
+tui_opts tui_opts_default(void);
+/** @brief Fullscreen options (alt screen + mouse tracking). */
+tui_opts tui_opts_fullscreen(void);
+/** @brief Built-in dark-slate/navy xterm-256 theme. */
+tui_theme tui_theme_default(void);
+
 typedef struct tui {
     int w, h;
     int fd_in, fd_out;
@@ -131,6 +178,13 @@ typedef struct tui {
     tui_cell *old;
     bool full;
     bool open;
+    bool alt_screen;
+    bool mouse_on;
+    bool hide_cursor;
+    bool clear_on_exit;
+    bool raw_in;
+    int inline_h;
+    int inline_cy;
     bool glyphs; /**< terminal speaks DEC Special Graphics */
     bool acs_on; /**< G0 is currently the DEC graphics set */
     struct termios orig;
@@ -139,11 +193,18 @@ typedef struct tui {
     char out[32768];
     int olen;
     tui_mouse mouse;
+    tui_theme theme;
 } tui;
 
 bool tui_alloc(tui *t, int w, int h);
 bool tui_open(tui *t);
+bool tui_open_opts(tui *t, const tui_opts *opts);
 void tui_close(tui *t);
+void tui_set_theme(tui *t, const tui_theme *th);
+void tui_enter_alt_screen(tui *t);
+void tui_exit_alt_screen(tui *t);
+/** @brief In inline mode, print a persistent line above the live TUI block. */
+void tui_println(tui *t, const char *fmt, ...);
 
 /** @brief Re-query the size; returns true when it changed and the buffers
  * moved. */
