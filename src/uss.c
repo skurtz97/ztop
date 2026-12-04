@@ -23,6 +23,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <utmpx.h>
 
 #ifdef __MVS__
 /** Copy at most @p n bytes of a name into @p dst, trimmed of blanks. */
@@ -170,3 +171,35 @@ bool uss_ps_read(uss_ps_list *out) {
     return false;
 }
 #endif /* __MVS__ */
+
+bool uss_users_read(uss_user_list *out) {
+    struct utmpx *u;
+
+    memset(out, 0, sizeof *out);
+    setutxent();
+    while ((u = getutxent()) != nullptr) {
+        uss_user *dst;
+
+        if (u->ut_type != USER_PROCESS || u->ut_user[0] == '\0')
+            continue;
+        if (out->nuser >= USS_MAX_USERS) {
+            out->truncated = true;
+            break;
+        }
+        dst = &out->user[out->nuser++];
+        (void)snprintf(dst->user, sizeof dst->user, "%.*s",
+                       (int)sizeof u->ut_user, u->ut_user);
+        (void)snprintf(dst->line, sizeof dst->line, "%.*s",
+                       (int)sizeof u->ut_line, u->ut_line);
+#ifdef __MVS__
+        (void)snprintf(dst->host, sizeof dst->host, "%.*s",
+                       (int)sizeof u->ut_host, u->ut_host);
+#else
+        (void)snprintf(dst->host, sizeof dst->host, "-");
+#endif
+        dst->pid = (int)u->ut_pid;
+        dst->login_sec = (long)u->ut_tv.tv_sec;
+    }
+    endutxent();
+    return true;
+}

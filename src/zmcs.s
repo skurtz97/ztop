@@ -215,7 +215,8 @@ DOCMD    DS    0H
          MGCRE TEXT=(R5),                                              X
                CONSID=(R6),                                            X
                MF=(E,(R10))
-         ST    R15,ZR_RC(,R11)
+         SLR   R0,R0               MGCRE has no RC (R15 is work reg)
+         ST    R0,ZR_RC(,R11)
          ST    R0,ZR_RSN(,R11)
          MODESET MODE=PROB
          B     BACKRC
@@ -252,16 +253,17 @@ BACK     DS    0H
          BR    R14
 *
 * Constants (read-only).
-* OPERP: MCSOPPRM (IEZVG111, 68 bytes = X'44', iead300_v3r2 p.1227).
-* Requests ROUTCODE=ALL, MLEVEL=ALL, MSCOPE=*ALL so unsolicited console
-* messages arrive when no RACF OPERPARM segment is defined; MCSOVRDN
-* and MCSOBYPN preserve RACF OPERPARM and MVS.MCSOPER.* checks.
+* OPERP: MCSOPPRM (IEZVG111, 68 bytes = X'44', iead300_v3r2 Table 607).
+* Requests ROUTCODE=ALL, MLEVEL=ALL, MSCOPE=*ALL, HARDCOPY (MCSOHDCY),
+* AUTO=YES, INTIDS=YES, UNKNIDS=YES, MONITOR=(JOBNAMES,SESS) so the full
+* real system log (hardcopy message set) streams through EMCS; MCSOVRDY
+* applies these attributes while MCSOBYPN preserves RACF MVS.MCSOPER.*.
 OPERP    DS    0F
-         DC    H'1'                +0  MCSOSTOR: 1 MB data space
+         DC    H'4'                +0  MCSOSTOR: 4 MB data space
          DC    X'4000'             +2  MCSOAUTH: MCSOAALL
-         DC    X'1000'             +4  MCSOMFRM: MCSOMFM
+         DC    X'E000'             +4  MCSOMFRM: TIME|SYSNAME|JOBNAME
          DC    X'0200'             +6  MCSOMLVL: MCSOMLAL (ALL)
-         DC    X'0000'             +8  MCSOMSGT: none
+         DC    X'A000'             +8  MCSOMSGT: MCSOMTJN|MCSOMTSS
          DC    X'80'               +10 MCSORCFL: MCSORCAL (ALL)
          DC    XL16'00'            +11 MCSORTCD
          DC    X'80'               +27 MCSOLOGC: MCSOLOGS
@@ -273,9 +275,9 @@ OPERP    DS    0F
          DC    X'80'               +54 MCSOMSFG: MCSOSALL (*ALL)
          DC    X'00'               +55 reserved
          DC    A(0)                +56 MCSOMSPT
-         DC    X'19'               +60 MCSOMISC: AUTN|HDCY|INTN
+         DC    X'2A'               +60 MCSOMISC: AUTY|HDCY|INTY
          DC    X'84'               +61 MCSOFLAG: MCSOVRDY|MCSOBYPN
-         DC    X'40'               +62 MCSOMSC2: MCSOUNKN
+         DC    X'80'               +62 MCSOMSC2: MCSOUNKY
          DC    XL5'00'             +63 reserved (total 68 = X'44')
 ZEROARS  DC    16F'0'              zero access registers for LAM
 MGCREL   MGCRE MF=L
