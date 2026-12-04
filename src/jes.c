@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef __MVS__
 static_assert(offsetof(zssi_req, ptr) == 4, "zssi_req.ptr");
@@ -140,6 +141,62 @@ static void decode_rc(const unsigned char *p, char *buf, size_t len) {
     }
 }
 
+/* Decode first 6 bytes of STCKE (bit 47 = 4096 us) to YYYY-MM-DD HH:MM:SS. */
+static void decode_stcke6(const unsigned char *p, char *buf, size_t len) {
+    uint64_t v = 0;
+    uint64_t secs1900;
+    time_t unix_t;
+    struct tm tm;
+
+    buf[0] = '\0';
+    for (int i = 0; i < 6; i++)
+        v = (v << 8) | p[i];
+    if (v == 0)
+        return;
+    /* 1 unit = 4096 us; 2208988800 s between 1900-01-01 and 1970-01-01. */
+    secs1900 = (v * 4096ULL) / 1000000ULL;
+    if (secs1900 < 2208988800ULL)
+        return;
+    unix_t = (time_t)(secs1900 - 2208988800ULL);
+    if (localtime_r(&unix_t, &tm) == nullptr)
+        return;
+    (void)snprintf(buf, len, "%04d-%02d-%02d %02d:%02d:%02d",
+                   tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+                   tm.tm_min, tm.tm_sec);
+}
+
+/* Decode packed 0CYYDDDF date + hundredths-of-sec time (STATJ2TR STJ2RTS). */
+static void decode_j2_ts(uint32_t date, uint32_t hund, char *buf, size_t len) {
+    static const unsigned mdays[12] = {31, 28, 31, 30, 31, 30,
+                                       31, 31, 30, 31, 30, 31};
+    unsigned century = (date >> 24) & 0xFu;
+    unsigned yy = ((date >> 20) & 0xFu) * 10u + ((date >> 16) & 0xFu);
+    unsigned ddd = ((date >> 12) & 0xFu) * 100u + ((date >> 8) & 0xFu) * 10u +
+                   ((date >> 4) & 0xFu);
+    unsigned year, leap, secs, month, day;
+
+    buf[0] = '\0';
+    if (date == 0 || century > 1 || ddd == 0 || ddd > 366)
+        return;
+    year = (century == 1 ? 2000u : 1900u) + yy;
+    leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 1u : 0u;
+    if (ddd > 365 + leap)
+        return;
+    secs = hund / 100u;
+    if (secs >= 24u * 3600u)
+        return;
+    day = ddd;
+    for (month = 0; month < 12; month++) {
+        unsigned mlen = mdays[month] + (month == 1 ? leap : 0);
+
+        if (day <= mlen)
+            break;
+        day -= mlen;
+    }
+    (void)snprintf(buf, len, "%04u-%02u-%02u %02u:%02u:%02u", year, month + 1,
+                   day, secs / 3600u, (secs / 60u) % 60u, secs % 60u);
+}
+
 bool jes_parse_job_terse(const unsigned char *tr, size_t len, jes_job *out) {
     static const char *const types[] = {"?", "STC", "TSU", "JOB", "APPC", "GRP"};
     unsigned char jtyp;
@@ -147,19 +204,43 @@ bool jes_parse_job_terse(const unsigned char *tr, size_t len, jes_job *out) {
     if (tr == nullptr || out == nullptr || len < 144)
         return false;
     *out = (jes_job){};
+    out->spool_tg = -1;
     copy_trim(out->name, sizeof out->name, tr + 4, 8);
     copy_trim(out->jobid, sizeof out->jobid, tr + 12, 8);
     copy_trim(out->cls, sizeof out->cls, tr + 28, 8);
     copy_trim(out->owner, sizeof out->owner, tr + 84, 8);
     copy_trim(out->sys, sizeof out->sys, tr + 100, 8);
+    copy_trim(out->mem, sizeof out->mem, tr + 108, 8);
     (void)snprintf(out->phase, sizeof out->phase, "%s", phase_name(tr[134]));
     out->held = (bool)(tr[135] == 2 || tr[135] == 3);
     out->dup_held = (bool)(tr[135] == 3);
     jtyp = tr[136];
     (void)snprintf(out->type, sizeof out->type, "%s",
                    jtyp < 6 ? types[jtyp] : "?");
+    out->prio = tr[137];
     decode_rc(tr + 140, out->rc, sizeof out->rc);
+    if (len >= 148)
+        out->qpos = be32(tr + 144);
+    if (len >= 160)
+        copy_trim(out->spool_pct, sizeof out->spool_pct, tr + 152, 8);
+    if (len >= 236)
+        out->spool_tg = (int)be32(tr + 232);
+    if (len >= 242)
+        decode_stcke6(tr + 236, out->start_ts, sizeof out->start_ts);
+    if (len >= 248)
+        decode_stcke6(tr + 242, out->end_ts, sizeof out->end_ts);
+    if (len >= 256)
+        copy_trim(out->sub_user, sizeof out->sub_user, tr + 248, 8);
+    if (len >= 276)
+        copy_trim(out->prog_name, sizeof out->prog_name, tr + 256, 20);
     return out->jobid[0] != '\0';
+}
+
+void jes_parse_job_j2(const unsigned char *j2, size_t len, jes_job *out) {
+    if (j2 == nullptr || out == nullptr || len < 68)
+        return;
+    decode_j2_ts(be32(j2 + 64), be32(j2 + 60), out->input_ts,
+                 sizeof out->input_ts);
 }
 
 bool jes_parse_dd_verbose(const unsigned char *sv, size_t len, jes_dd *out) {
@@ -278,6 +359,7 @@ bool jes_list_jobs(jes_work *w, jes_job_list *out) {
         ohdr = be16(jq + 4);
         total = be16(jq + ohdr);
         pos = (size_t)ohdr + 4;
+        jes_job *cur_job = nullptr;
         while (pos + 4 <= (size_t)ohdr + total) {
             uint16_t slen = be16(jq + pos);
             unsigned char stype = jq[pos + 2];
@@ -287,12 +369,15 @@ bool jes_list_jobs(jes_work *w, jes_job_list *out) {
             if (stype == 0x01 /* STTRTERS */) {
                 if (out->njob < JES_MAX_JOBS) {
                     if (jes_parse_job_terse(jq + pos, slen,
-                                            &out->job[out->njob]))
+                                            &out->job[out->njob])) {
+                        cur_job = &out->job[out->njob];
                         out->njob++;
+                    }
                 } else {
                     out->truncated = true;
                 }
-                break;
+            } else if (stype == 0x02 /* STJ2TERS */ && cur_job != nullptr) {
+                jes_parse_job_j2(jq + pos, slen, cur_job);
             }
             pos += slen;
         }

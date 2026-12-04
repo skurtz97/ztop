@@ -29,16 +29,26 @@ typedef struct jes_work {
     alignas(8) unsigned char buf[JES_WORK_SIZE];
 } jes_work;
 
-/** One JES2 job from SSI 80 STATJQTR. */
+/** One JES2 job from SSI 80 STATJQTR + STATJ2TR. */
 typedef struct jes_job {
     char name[9];
     char jobid[9];
     char owner[9];
+    char sub_user[9];   /**< STTRSUBU (+248): submitting userid */
+    char prog_name[21]; /**< STTRPNAM (+256): programmer name from JOB card */
     char cls[9];
     char sys[9];
+    char mem[9];        /**< STTRMEM (+108): JES2 member */
     char phase[12];
     char rc[12];
     char type[5];
+    char spool_pct[10]; /**< STTRSPUS (+152): percent spool utilization */
+    char start_ts[20];  /**< execution start (STTRXTS) YYYY-MM-DD HH:MM:SS */
+    char end_ts[20];    /**< execution end (STTRXTE) YYYY-MM-DD HH:MM:SS */
+    char input_ts[20];  /**< reader/input start (STATJ2TR STJ2RTS) */
+    unsigned int prio;  /**< STTRPRIO (+137): job priority */
+    unsigned int qpos;  /**< STTRQPOS (+144): queue position */
+    int spool_tg;       /**< STTRSPAC (+232): track groups (-1 = unknown) */
     bool held;
     bool dup_held;
 } jes_job;
@@ -77,6 +87,7 @@ typedef struct jes_spool {
 
 /* Pure parsers (compiled and unit-tested on Linux as well as z/OS). */
 bool jes_parse_job_terse(const unsigned char *tr, size_t len, jes_job *out);
+void jes_parse_job_j2(const unsigned char *j2, size_t len, jes_job *out);
 bool jes_parse_dd_verbose(const unsigned char *sv, size_t len, jes_dd *out);
 
 /* Live JES2 operations (z/OS; on other hosts set err and return false). */
