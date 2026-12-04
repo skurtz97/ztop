@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "sys.h"
+#include "zsys.h"
 
 static void test_subsys(void) {
     unsigned char raw[36];
@@ -141,6 +141,14 @@ int main(void) {
         assert(strcmp(zsys_model_name("8561"), "IBM z15") == 0);
         assert(strcmp(zsys_model_name("9999"), "") == 0);
         assert(!zsys_parse_cpuid("SHORT", ser, sizeof ser, typ, sizeof typ));
+    }
+
+    /* Umbrella header capability query. */
+    {
+        zsys_caps caps;
+
+        zsys_get_caps(&caps);
+        assert(strcmp(caps.version, ZSYS_VERSION_STR) == 0);
     }
 
     (void)printf("test_sys: ok\n");

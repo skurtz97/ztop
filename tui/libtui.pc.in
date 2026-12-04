@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: libtui
+Description: Zero-dependency C23 terminal UI library (inline and fullscreen, Bubble Tea inspired)
+Version: 0.5.0
+Libs: -L${libdir} -ltui
+Cflags: -I${includedir}/tui

@@ -51,7 +51,7 @@ ASFLAGS  = -fno-integrated-as -Xpreprocessor -P
 AR = ar
 ZSYS_COBJ = src/vsm.o src/sys.o src/uss.o src/mdb.o src/zmcs.o src/jes.o
 ZSYS_AOBJ = src/zvslist.o src/zmcs_asm.o src/zssi.o
-ZSYS_HDR  = src/vsm.h src/sys.h src/uss.h src/mdb.h src/zmcs.h src/jes.h src/zssi.h
+ZSYS_HDR  = src/zsys.h src/vsm.h src/sys.h src/uss.h src/mdb.h src/zmcs.h src/jes.h src/zssi.h
 TUI_OBJ   = tui/tui.o
 TUI_HDR   = tui/tui.h
 
@@ -83,9 +83,9 @@ all:
 # through the EBCDIC converter and see ASCII, not EBCDIC.  Not the default
 # goal: `make` builds the program, `make tag` tags.
 tag:
-	@-chtag -t -c ISO8859-1 Makefile README.md DESIGN.md tests/*.sh tests/*.py
+	@-chtag -t -c ISO8859-1 Makefile README.md DESIGN.md libzsys.pc.in docs/*.md tests/*.sh tests/*.py
 	@-chtag -t -c ISO8859-1 src/*.c src/*.h src/*.S src/*.s tui/*.c tui/*.h
-	@-chtag -t -c ISO8859-1 tui/Makefile tui/test_tui.c tui/demo.c
+	@-chtag -t -c ISO8859-1 tui/Makefile tui/README.md tui/libtui.pc.in tui/test_tui.c tui/demo.c
 
 ztop: src/ztop.o libzsys.a libtui.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/ztop.o libzsys.a libtui.a
@@ -187,11 +187,17 @@ install: ztop
 	ls -E $(DESTDIR)$(SBINDIR)/ztop
 
 install-libs: libs
-	mkdir -p $(DESTDIR)$(LIBDIR) $(DESTDIR)$(INCLUDEDIR)/zsys $(DESTDIR)$(INCLUDEDIR)/tui
+	mkdir -p $(DESTDIR)$(LIBDIR)/pkgconfig $(DESTDIR)$(INCLUDEDIR)/zsys $(DESTDIR)$(INCLUDEDIR)/tui
 	cp libzsys.a $(DESTDIR)$(LIBDIR)/libzsys.a
 	cp libtui.a $(DESTDIR)$(LIBDIR)/libtui.a
 	cp $(ZSYS_HDR) $(DESTDIR)$(INCLUDEDIR)/zsys/
 	cp $(TUI_HDR) $(DESTDIR)$(INCLUDEDIR)/tui/
+	sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@LIBDIR@|$(LIBDIR)|g' \
+	    -e 's|@INCLUDEDIR@|$(INCLUDEDIR)|g' libzsys.pc.in \
+	    > $(DESTDIR)$(LIBDIR)/pkgconfig/libzsys.pc
+	sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@LIBDIR@|$(LIBDIR)|g' \
+	    -e 's|@INCLUDEDIR@|$(INCLUDEDIR)|g' tui/libtui.pc.in \
+	    > $(DESTDIR)$(LIBDIR)/pkgconfig/libtui.pc
 
 clean:
 	rm -f ztop libzsys.a libtui.a src/ztop.o $(ZSYS_COBJ) $(ZSYS_AOBJ) $(TUI_OBJ) tests/test_vsm tests/test_sys tests/test_mdb tests/test_jes tui/test_tui tui/demo

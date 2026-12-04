@@ -56,9 +56,32 @@ static void restore(tui *t) {
     if (!t->open)
         return;
     /* Leave the graphics character set even if a signal cut a frame short. */
-    wr(t->fd_out, RESET ESCS "(B" CUR_ON MOUSE_OFF ALT_OFF,
-       strlen(RESET ESCS "(B" CUR_ON MOUSE_OFF ALT_OFF));
-    (void)tcsetattr(t->fd_in, TCSANOW, &t->orig);
+    if (!t->alt_screen) {
+        char seq[64];
+        int n = 0;
+
+        if (t->clear_on_exit) {
+            if (t->inline_cy > 0)
+                n += snprintf(seq + n, sizeof seq - (size_t)n, "\r%s[%dA",
+                              ESCS, t->inline_cy);
+            else
+                n += snprintf(seq + n, sizeof seq - (size_t)n, "\r");
+            n += snprintf(seq + n, sizeof seq - (size_t)n, "%s[J", ESCS);
+        } else {
+            n += snprintf(seq + n, sizeof seq - (size_t)n, "\r\n");
+        }
+        if (n > 0)
+            wr(t->fd_out, seq, (size_t)n);
+    }
+    wr(t->fd_out, RESET ESCS "(B", strlen(RESET ESCS "(B"));
+    if (t->hide_cursor)
+        wr(t->fd_out, CUR_ON, strlen(CUR_ON));
+    if (t->mouse_on)
+        wr(t->fd_out, MOUSE_OFF, strlen(MOUSE_OFF));
+    if (t->alt_screen)
+        wr(t->fd_out, ALT_OFF, strlen(ALT_OFF));
+    if (t->raw_in)
+        (void)tcsetattr(t->fd_in, TCSANOW, &t->orig);
 }
 
 static void on_winch(int sig) {
@@ -259,14 +282,77 @@ bool tui_alloc(tui *t, int w, int h) {
     t->w = w;
     t->h = h;
     t->full = true;
+    if (t->theme.plain.fg == 0 && t->theme.plain.bg == 0 &&
+        t->theme.title.fg == 0)
+        t->theme = tui_theme_default();
     tui_clear(t);
     return true;
+}
+
+tui_opts tui_opts_default(void) {
+    return (tui_opts){
+        .alt_screen = false,
+        .mouse = false,
+        .hide_cursor = true,
+        .catch_signals = true,
+        .clear_on_exit = false,
+        .inline_h = 8,
+        .fd_in = TUI_FD_DEFAULT,
+        .fd_out = TUI_FD_DEFAULT,
+    };
+}
+
+tui_opts tui_opts_fullscreen(void) {
+    return (tui_opts){
+        .alt_screen = true,
+        .mouse = true,
+        .hide_cursor = true,
+        .catch_signals = true,
+        .clear_on_exit = false,
+        .inline_h = 0,
+        .fd_in = TUI_FD_DEFAULT,
+        .fd_out = TUI_FD_DEFAULT,
+    };
+}
+
+tui_theme tui_theme_default(void) {
+    return (tui_theme){
+        .plain = TUI_PLAIN,
+        .title = TUI_TITLE,
+        .frame = TUI_FRAME,
+        .label = TUI_LABEL,
+        .good = TUI_GOOD,
+        .warn = TUI_WARN,
+        .bad = TUI_BAD,
+        .tab_on = TUI_TAB_ON,
+        .tab_off = TUI_TAB_OFF,
+        .accent = TUI_ACCENT,
+        .meta = TUI_META,
+        .keycap = TUI_KEYCAP,
+        .badge = TUI_BADGE,
+        .bar = TUI_BAR,
+        .sel_bg = TUI_SEL_BG,
+        .zebra_bg = TUI_ZEBRA_BG,
+    };
+}
+
+void tui_set_theme(tui *t, const tui_theme *th) {
+    if (t != nullptr && th != nullptr)
+        t->theme = *th;
 }
 
 bool tui_resize(tui *t) {
     int w, h;
 
     probe_size(t, &w, &h);
+    if (!t->alt_screen) {
+        int want = t->inline_h > 0 ? t->inline_h : 8;
+
+        if (want < h)
+            h = want;
+        if (h < 2)
+            h = 2;
+    }
     if (w == t->w && h == t->h)
         return false;
     return tui_alloc(t, w, h);
@@ -300,37 +386,54 @@ static bool term_glyphs(void) {
     return false;
 }
 
-bool tui_open(tui *t) {
+bool tui_open_opts(tui *t, const tui_opts *opts) {
+    tui_opts o = opts != nullptr ? *opts : tui_opts_default();
     struct termios r;
 
     memset(t, 0, sizeof *t);
+    t->theme = tui_theme_default();
     t->glyphs = term_glyphs();
-    t->fd_in = 0;
-    t->fd_out = 1;
-    if (!isatty(t->fd_in) || !isatty(t->fd_out))
+    t->alt_screen = o.alt_screen;
+    t->mouse_on = o.mouse;
+    t->hide_cursor = o.hide_cursor;
+    t->clear_on_exit = o.clear_on_exit;
+    t->inline_h = o.inline_h > 0 ? o.inline_h : 8;
+    t->fd_in = o.fd_in == TUI_FD_DEFAULT ? STDIN_FILENO : o.fd_in;
+    t->fd_out = o.fd_out == TUI_FD_DEFAULT ? STDOUT_FILENO : o.fd_out;
+    if (t->fd_out < 0 || !isatty(t->fd_out))
         return false;
-    if (tcgetattr(t->fd_in, &t->orig) != 0)
-        return false;
-    r = t->orig;
-    r.c_lflag &= (tcflag_t) ~(ICANON | ECHO | ISIG | IEXTEN);
-    r.c_iflag &= (tcflag_t) ~(IXON | ICRNL | BRKINT | INPCK | ISTRIP);
-    r.c_oflag &= (tcflag_t)~OPOST;
-    r.c_cc[VMIN] = 0;
-    r.c_cc[VTIME] = 0;
-    if (tcsetattr(t->fd_in, TCSANOW, &r) != 0)
-        return false;
+    if (t->fd_in >= 0) {
+        if (!isatty(t->fd_in) || tcgetattr(t->fd_in, &t->orig) != 0)
+            return false;
+        r = t->orig;
+        r.c_lflag &= (tcflag_t) ~(ICANON | ECHO | ISIG | IEXTEN);
+        r.c_iflag &= (tcflag_t) ~(IXON | ICRNL | BRKINT | INPCK | ISTRIP);
+        r.c_oflag &= (tcflag_t)~OPOST;
+        r.c_cc[VMIN] = 0;
+        r.c_cc[VTIME] = 0;
+        if (tcsetattr(t->fd_in, TCSANOW, &r) != 0)
+            return false;
+        t->raw_in = true;
+    }
 
     t->open = true;
     g_tui = t;
     g_winch = 0;
-    install_signal(SIGTERM, on_term);
-    install_signal(SIGINT, on_term);
-    install_signal(SIGHUP, on_term);
-    install_signal(SIGQUIT, on_term);
+    if (o.catch_signals) {
+        install_signal(SIGTERM, on_term);
+        install_signal(SIGINT, on_term);
+        install_signal(SIGHUP, on_term);
+        install_signal(SIGQUIT, on_term);
 #ifdef SIGWINCH
-    install_signal(SIGWINCH, on_winch);
+        install_signal(SIGWINCH, on_winch);
 #endif
-    outs(t, ALT_ON CUR_OFF CLEAR MOUSE_ON);
+    }
+    if (t->alt_screen)
+        outs(t, ALT_ON CLEAR);
+    if (t->hide_cursor)
+        outs(t, CUR_OFF);
+    if (t->mouse_on)
+        outs(t, MOUSE_ON);
     out_flush(t);
     if (!tui_resize(t)) {
         restore(t);
@@ -338,7 +441,85 @@ bool tui_open(tui *t) {
         g_tui = nullptr;
         return false;
     }
+    if (!t->alt_screen && t->h > 1) {
+        /* Reserve t->h rows on the normal scrollback and return to row 0. */
+        for (int i = 0; i < t->h - 1; i++)
+            outs(t, "\r\n");
+        outf(t, "\r%s[%dA", ESCS, t->h - 1);
+        out_flush(t);
+        t->inline_cy = 0;
+    }
     return true;
+}
+
+bool tui_open(tui *t) {
+    tui_opts o = tui_opts_fullscreen();
+
+    return tui_open_opts(t, &o);
+}
+
+void tui_enter_alt_screen(tui *t) {
+    if (!t->open || t->alt_screen)
+        return;
+    if (t->inline_cy > 0)
+        outf(t, "\r%s[%dA", ESCS, t->inline_cy);
+    else
+        outs(t, "\r");
+    outs(t, ESCS "[J" ALT_ON CLEAR);
+    out_flush(t);
+    t->alt_screen = true;
+    t->inline_cy = 0;
+    (void)tui_resize(t);
+    t->full = true;
+}
+
+void tui_exit_alt_screen(tui *t) {
+    if (!t->open || !t->alt_screen)
+        return;
+    outs(t, ALT_OFF);
+    out_flush(t);
+    t->alt_screen = false;
+    (void)tui_resize(t);
+    if (t->h > 1) {
+        for (int i = 0; i < t->h - 1; i++)
+            outs(t, "\r\n");
+        outf(t, "\r%s[%dA", ESCS, t->h - 1);
+        out_flush(t);
+    }
+    t->inline_cy = 0;
+    t->full = true;
+}
+
+void tui_println(tui *t, const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    int n;
+
+    if (!t->open || t->alt_screen || fmt == nullptr)
+        return;
+    va_start(ap, fmt);
+    n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return;
+    if ((size_t)n >= sizeof buf)
+        n = (int)sizeof buf - 1;
+    if (t->inline_cy > 0)
+        outf(t, "\r%s[%dA", ESCS, t->inline_cy);
+    else
+        outs(t, "\r");
+    outs(t, RESET ESCS "[J");
+    out(t, buf, (size_t)n);
+    outs(t, "\r\n");
+    if (t->h > 1) {
+        for (int i = 0; i < t->h - 1; i++)
+            outs(t, "\r\n");
+        outf(t, "\r%s[%dA", ESCS, t->h - 1);
+    }
+    out_flush(t);
+    t->inline_cy = 0;
+    t->full = true;
+    tui_flush(t);
 }
 
 void tui_close(tui *t) {
@@ -523,6 +704,52 @@ void tui_flush(tui *t) {
 
     if (!t->open)
         return;
+    if (!t->alt_screen) {
+        /* Inline (non-fullscreen) mode: return to row 0 of our reserved
+         * region and redraw every row cleanly with clear-to-EOL. */
+        if (t->inline_cy > 0)
+            outf(t, "\r%s[%dA", ESCS, t->inline_cy);
+        else
+            outs(t, "\r");
+        for (int y = 0; y < t->h; y++) {
+            tui_cell *row = t->cur + (size_t)y * (size_t)t->w;
+            int last = t->w;
+
+            while (last > 0 && row[last - 1].ch == ' ' &&
+                   row[last - 1].bg == TUI_COLOR_DEFAULT &&
+                   row[last - 1].attr == 0)
+                last--;
+            for (int i = 0; i < last; i++) {
+                bool acs = (row[i].attr & TUI_ACS) != 0;
+
+                if (row[i].fg != lfg || row[i].bg != lbg || row[i].attr != la) {
+                    sgr(t, row[i].fg, row[i].bg, row[i].attr);
+                    lfg = row[i].fg;
+                    lbg = row[i].bg;
+                    la = row[i].attr;
+                }
+                if (acs != t->acs_on) {
+                    outs(t, acs ? ESCS "(0" : ESCS "(B");
+                    t->acs_on = acs;
+                }
+                char c = (char)(row[i].ch != 0 ? row[i].ch : ' ');
+                out(t, &c, 1);
+            }
+            if (t->acs_on) {
+                outs(t, ESCS "(B");
+                t->acs_on = false;
+            }
+            outs(t, RESET ESCS "[K");
+            lfg = lbg = la = -1;
+            if (y + 1 < t->h)
+                outs(t, "\r\n");
+        }
+        t->inline_cy = t->h > 0 ? t->h - 1 : 0;
+        t->full = false;
+        memcpy(t->old, t->cur, (size_t)t->w * (size_t)t->h * sizeof *t->cur);
+        out_flush(t);
+        return;
+    }
     if (t->full) {
         outs(t, CLEAR);
         memset(t->old, 0, (size_t)t->w * (size_t)t->h * sizeof *t->old);
@@ -863,6 +1090,14 @@ int tui_key(tui *t, int timeout_ms) {
         fd_set f;
         struct timeval tv, *ptv = nullptr;
 
+        if (t->fd_in < 0) {
+            if (wait > 0) {
+                tv.tv_sec = wait / 1000;
+                tv.tv_usec = (wait % 1000) * 1000;
+                (void)select(0, nullptr, nullptr, nullptr, &tv);
+            }
+            return g_winch ? (g_winch = 0, TUI_KEY_RESIZE) : TUI_KEY_NONE;
+        }
         FD_ZERO(&f);
         FD_SET(t->fd_in, &f);
         if (wait >= 0) {
