@@ -418,6 +418,33 @@ static void test_opts_and_inline(void) {
         free(t.cur);
         free(t.old);
     }
+
+    /* Tree widget: expand/collapse and parent navigation. */
+    {
+        tui_tree tr;
+
+        memset(&tr, 0, sizeof tr);
+        tr.node[0] = (tui_tree_node){
+            .parent = -1, .depth = 0, .expanded = true, .style = TUI_ACCENT};
+        (void)snprintf(tr.node[0].label, sizeof tr.node[0].label, "ROOT");
+        tr.node[1] = (tui_tree_node){
+            .parent = 0, .depth = 1, .expanded = true, .style = TUI_PLAIN};
+        (void)snprintf(tr.node[1].label, sizeof tr.node[1].label, "CHILD1");
+        tr.node[2] = (tui_tree_node){
+            .parent = 0, .depth = 1, .expanded = true, .style = TUI_PLAIN};
+        (void)snprintf(tr.node[2].label, sizeof tr.node[2].label, "CHILD2");
+        tr.count = 3;
+        tui_tree_rebuild(&tr);
+        CHECK(tr.nvis == 3 && tr.node[0].has_children);
+        CHECK(tui_tree_key(&tr, ' ', 10)); /* collapse ROOT */
+        CHECK(tr.nvis == 1);
+        CHECK(tui_tree_key(&tr, TUI_KEY_RIGHT, 10)); /* expand ROOT */
+        CHECK(tr.nvis == 3);
+        CHECK(tui_tree_key(&tr, TUI_KEY_DOWN, 10)); /* move to CHILD1 */
+        CHECK(tui_tree_selected(&tr) == &tr.node[1]);
+        CHECK(tui_tree_key(&tr, TUI_KEY_LEFT, 10)); /* jump back to ROOT */
+        CHECK(tui_tree_selected(&tr) == &tr.node[0]);
+    }
 }
 
 int main(void) {

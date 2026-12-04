@@ -356,6 +356,38 @@ void tui_action_bar(tui *t, int x, int y, int w, const char *spec);
 void tui_kv(tui *t, tui_rect r, int row, int label_w, const char *label,
             const char *value, tui_style val_st);
 
+/* ---- collapsible tree widget ----------------------------------------- */
+
+enum { TUI_TREE_MAX = 256 };
+
+typedef struct tui_tree_node {
+    int parent;        /**< index of parent node in tree, or -1 for root */
+    int depth;         /**< nesting level (0 = root) */
+    bool expanded;     /**< children visible when true */
+    bool has_children; /**< set by tui_tree_rebuild() */
+    char label[48];    /**< primary node label */
+    char meta[64];     /**< secondary info shown to the right */
+    tui_style style;   /**< style for the label */
+    int user_id;       /**< caller-defined index/tag */
+} tui_tree_node;
+
+typedef struct tui_tree {
+    tui_tree_node node[TUI_TREE_MAX];
+    int count;
+    int vis[TUI_TREE_MAX];
+    int nvis;
+    tui_viewport vp;
+} tui_tree;
+
+/** @brief Recompute has_children and visible node list after edits/toggles. */
+void tui_tree_rebuild(tui_tree *tr);
+/** @brief Draw the visible portion of @p tr inside @p r. */
+void tui_tree_draw(tui *t, tui_rect r, const tui_tree *tr);
+/** @brief Handle tree navigation and expand/collapse keys. */
+bool tui_tree_key(tui_tree *tr, int key, int height);
+/** @brief Currently selected node, or nullptr when empty. */
+const tui_tree_node *tui_tree_selected(const tui_tree *tr);
+
 #ifdef __cplusplus
 }
 #endif
