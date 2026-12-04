@@ -402,21 +402,36 @@ enum {
     SEC_APF,
     SEC_LNKLST,
     SEC_SYM,
+    SEC_USERS,
     SEC_STORAGE, /* the group row: the four areas as one openable folder */
     SEC_COUNT
 };
 static const char *const sec_names[SEC_COUNT] = {
-    "CSA",        "SQA",        "LSQA",       "PVT",       "SYSTEM",
-    "ADDR SPACES","PAGING",     "PROCESSES",  "FILE SYSTEMS", "CONSOLE",
-    "JOBS",       "SUBSYSTEMS", "APF LIST",   "LINKLIST",  "SYMBOLS",
-    "STORAGE",
+    "CSA",          "SQA",        "LSQA",       "PVT",       "SYSTEM",
+    "ADDR SPACES",  "PAGING",     "PROCESSES",  "FILE SYSTEMS", "CONSOLE",
+    "JOBS",         "SUBSYSTEMS", "APF LIST",   "LINKLIST",  "SYMBOLS",
+    "ONLINE USERS", "STORAGE",
 };
 /* The collector and the storage code predate the browser and switch on
  * tab and sub; the browser keeps those two derived from the section. */
-static const int sec_tab[SEC_COUNT] = {0, 0, 0, 0, 1, 2, 3, 4,
-                                       5, 6, 7, 8, 9, 10, 11, 0};
-static const int sec_sub[SEC_COUNT] = {0, 1, 2, 3, 0, 0, 0, 0,
+static const int sec_tab[SEC_COUNT] = {0, 0, 0, 0,  1,  2,  3,  4,  5,
+                                       6, 7, 8, 9, 10, 11, 12, 0};
+static const int sec_sub[SEC_COUNT] = {0, 1, 2, 3, 0, 0, 0, 0, 0,
                                        0, 0, 0, 0, 0, 0, 0, 0};
+
+enum { MAX_ONLINE_USERS = 256 };
+
+typedef struct online_user {
+    char user[32];
+    char type[8]; /* "TSO" or "USS" */
+    char line[32];
+    char host[64];
+    unsigned int asid;
+    uint32_t ascb;
+    uint32_t tsb;
+    int pid;
+    long login_sec;
+} online_user;
 
 typedef struct app {
     vsm_info info[4];
@@ -490,13 +505,19 @@ typedef struct app {
     int log_last_len;
     unsigned char log_mdb_head[16];
     tui_viewport log_vp;
-    /* Row line-command and confirmation prompts (SDSF-style actions). */
+    /* Row line-command modal, detail modal, double-click, and confirmation. */
     bool linecmd;
+    int lcmd_sel;
+    bool detail_modal;
+    int64_t last_click_ms;
+    int last_click_sec;
+    int last_click_lvl;
+    int last_click_row;
     bool confirming;
     int confirm_kind;
     int confirm_pid;
     int confirm_sig;
-    char confirm_target[16];
+    char confirm_target[32];
     char confirm_msg[96];
     /* JES2 jobs & spool browser: 0 = jobs, 1 = job DDs, 2 = spool lines. */
     jes_job_list jjobs;
@@ -538,12 +559,21 @@ typedef struct app {
     int sym_order[ZSYM_MAX];
     int sym_rows;
     tui_table sym_tbl;
+    /* Online users: TSO/E (ASCBTSB != 0) + USS/SSH (utmpx). */
+    uss_user_list uusers;
+    online_user users[MAX_ONLINE_USERS];
+    int nusers;
+    int user_order[MAX_ONLINE_USERS];
+    int user_rows;
+    bool have_users;
+    tui_table user_tbl;
 } app;
 
 enum {
     CFM_NONE = 0,
     CFM_KILL,
     CFM_CANCEL_AS,
+    CFM_CANCEL_USER,
     CFM_JOB_HOLD,
     CFM_JOB_REL,
     CFM_JOB_CAN,
@@ -598,6 +628,11 @@ static void filter_lnklst(app *a);
 static void lnklst_refresh(app *a);
 static void filter_syms(app *a);
 static void syms_refresh(app *a);
+static void filter_users(app *a);
+static void users_refresh(app *a);
+static bool panel_has_linecmds(const app *a);
+static void open_linecmd_modal(app *a);
+static void panel_default_action(app *a, int w, int h);
 
 /* The console is named after the caller, so two people (or two sessions)
  * do not collide on one name and the RACF profile can be that user's
@@ -707,6 +742,8 @@ static tui_viewport *vp_of(app *a) {
         return &a->lnk_tbl.vp;
     if (a->sec == SEC_SYM)
         return &a->sym_tbl.vp;
+    if (a->sec == SEC_USERS)
+        return &a->user_tbl.vp;
     return &a->kv_vp;
 }
 
@@ -740,6 +777,8 @@ static int vrows(const app *a) {
         return a->lnk_rows;
     if (a->sec == SEC_SYM)
         return a->sym_rows;
+    if (a->sec == SEC_USERS)
+        return a->user_rows;
     if (a->sec == SEC_STORAGE)
         return 4;
     return build_rows(a, tmp, 16);
@@ -1069,13 +1108,16 @@ enum {
         (1u << SEC_PVT),
     MB_SORTABLE = MB_STORAGE | (1u << SEC_JOBS),
     MB_FILTERABLE = MB_SORTABLE | (1u << SEC_SPOOL) | (1u << SEC_SUBSYS) |
-                    (1u << SEC_APF) | (1u << SEC_LNKLST) | (1u << SEC_SYM),
+                    (1u << SEC_APF) | (1u << SEC_LNKLST) | (1u << SEC_SYM) |
+                    (1u << SEC_USERS),
     MB_FOLD = 1u << SEC_PVT,
     MB_PS = 1u << SEC_PS,
     MB_LOG = 1u << SEC_LOG,
     MB_SPOOL = 1u << SEC_SPOOL,
     MB_SUBSYS = 1u << SEC_SUBSYS,
-    MB_ROWACT = (1u << SEC_PS) | (1u << SEC_JOBS) | (1u << SEC_SPOOL),
+    MB_ROWACT = (1u << SEC_PS) | (1u << SEC_FS) | (1u << SEC_JOBS) |
+                (1u << SEC_SPOOL) | (1u << SEC_SUBSYS) | (1u << SEC_APF) |
+                (1u << SEC_LNKLST) | (1u << SEC_SYM) | (1u << SEC_USERS),
     MB_ALL = (1u << SEC_COUNT) - 1,
 };
 
@@ -1087,23 +1129,23 @@ static const tui_binding keymap[] = {
     {"1a-1d", "storage area", "panes", MB_STORAGE | (1u << SEC_STORAGE), false},
     {"TAB", "switch pane", "panes", MB_ALL, true},
     {"[ ]", "prev/next sec", "panes", MB_ALL, false},
-    {"Enter", "open / detail", "panes", MB_ALL, false},
+    {"Enter/s", "select / detail", "panes", MB_ROWACT, true},
+    {"x", "line cmds", "panes", MB_ROWACT, true},
     {":", "command", "panes", MB_ALL, true},
     /* moving */
     {"j k", "up / down", "moving", MB_ALL, false},
     {"PgUp PgDn", "page", "moving", MB_ALL, false},
     {"g G", "top / bottom", "moving", MB_ALL, false},
-    {"s S", "sort / rev", "moving", MB_SORTABLE, true},
+    {"s S", "sort / rev", "moving", MB_STORAGE, true},
+    {"o O", "sort / rev", "moving", 1u << SEC_JOBS, false},
     {"/", "filter", "moving", MB_FILTERABLE, true},
     {"t", "fold TCBs", "moving", MB_FOLD, false},
     /* SDSF-style row actions */
-    {"? / s", "spool DDs", "actions", MB_SPOOL, true},
-    {"h a", "hold / rel", "actions", MB_SPOOL, true},
-    {"c p", "cancel / prg", "actions", MB_SPOOL, true},
-    {"c / ?", "cancel / DDs", "actions", 1u << SEC_JOBS, true},
-    {"K / X", "TERM / KILL", "actions", MB_PS, true},
+    {"h a", "hold / rel", "actions", MB_SPOOL, false},
+    {"c p", "cancel / prg", "actions", MB_SPOOL, false},
+    {"c / ?", "cancel / DDs", "actions", 1u << SEC_JOBS, false},
+    {"K / X", "TERM / KILL", "actions", MB_PS, false},
     {"/", "MVS cmd", "actions", MB_LOG, true},
-    {"x", "line cmd bar", "actions", MB_ROWACT, false},
     /* the screen */
     {"P", "pause", "the screen", MB_ALL, false},
     {"r", "refresh", "the screen", MB_ALL, false},
@@ -1592,6 +1634,8 @@ static void set_sec(app *a, int sec) {
     } else if (sec == SEC_SYM) {
         if (!a->have_syms)
             syms_refresh(a);
+    } else if (sec == SEC_USERS) {
+        users_refresh(a);
     }
 }
 
@@ -1606,6 +1650,7 @@ static void filter_changed(app *a) {
     filter_apf(a);
     filter_lnklst(a);
     filter_syms(a);
+    filter_users(a);
     a->storage.vp.sel = 0;
     a->storage.vp.top = 0;
     a->pvt_vp.sel = 0;
@@ -1622,6 +1667,8 @@ static void filter_changed(app *a) {
     a->lnk_tbl.vp.top = 0;
     a->sym_tbl.vp.sel = 0;
     a->sym_tbl.vp.top = 0;
+    a->user_tbl.vp.sel = 0;
+    a->user_tbl.vp.top = 0;
 }
 
 /* ---- the command line ---- */
@@ -1674,6 +1721,8 @@ static const command commands[] = {
     {"lnk", "lnklst", "", "active LNKLST concatenation (LLT)", SEC_LNKLST},
     {"linklist", nullptr, "", "active LNKLST concatenation (LLT)", SEC_LNKLST},
     {"sym", "symbols", "", "static system symbols (SYMBT)", SEC_SYM},
+    {"users", "who", "", "online TSO and USS users", SEC_USERS},
+    {"tso", nullptr, "", "online TSO and USS users", SEC_USERS},
     {"sort", nullptr, "<column>", "sort this table", ACT_SORT},
     {"filter", nullptr, "<text>", "filter, empty clears", ACT_FILTER},
     {"interval", nullptr, "<seconds>", "refresh 1..60 s", ACT_INTERVAL},
@@ -2114,6 +2163,97 @@ static void syms_refresh(app *a) {
     filter_syms(a);
 }
 
+static void filter_users(app *a) {
+    int n = 0;
+
+    for (int i = 0; i < a->nusers; i++) {
+        const online_user *u = &a->users[i];
+        char key[128];
+
+        (void)snprintf(key, sizeof key, "%s %s %s %s", u->user, u->type,
+                       u->line, u->host);
+        if (match(key, a->filter))
+            a->user_order[n++] = i;
+    }
+    a->user_rows = n;
+    if (a->user_tbl.vp.sel >= n)
+        a->user_tbl.vp.sel = n > 0 ? n - 1 : 0;
+}
+
+/* Combine TSO/E users (ASCBTSB != 0) and USS/SSH users (utmpx). */
+static void users_refresh(app *a) {
+    a->nusers = 0;
+    if (a->have_sys) {
+        for (int i = 0; i < a->sys.njobs && a->nusers < MAX_ONLINE_USERS; i++) {
+            const zjob *j = &a->sys.job[i];
+
+            if (j->tsb == 0)
+                continue;
+            online_user *u = &a->users[a->nusers++];
+            *u = (online_user){};
+            (void)snprintf(u->user, sizeof u->user, "%s", j->name);
+            (void)snprintf(u->type, sizeof u->type, "TSO");
+            (void)snprintf(u->line, sizeof u->line, "TSU");
+            (void)snprintf(u->host, sizeof u->host, "TSO/E");
+            u->asid = j->asid;
+            u->ascb = j->ascb;
+            u->tsb = j->tsb;
+        }
+    }
+    if (uss_users_read(&a->uusers)) {
+        for (int i = 0;
+             i < a->uusers.nuser && a->nusers < MAX_ONLINE_USERS; i++) {
+            const uss_user *src = &a->uusers.user[i];
+            online_user *u = &a->users[a->nusers++];
+
+            *u = (online_user){};
+            (void)snprintf(u->user, sizeof u->user, "%s", src->user);
+            (void)snprintf(u->type, sizeof u->type, "USS");
+            (void)snprintf(u->line, sizeof u->line, "%s",
+                           src->line[0] ? src->line : "-");
+            (void)snprintf(u->host, sizeof u->host, "%s",
+                           src->host[0] ? src->host : "-");
+            u->pid = src->pid;
+            u->login_sec = src->login_sec;
+        }
+    }
+    a->have_users = true;
+    filter_users(a);
+}
+
+static void user_ask_action(app *a) {
+    const online_user *u;
+
+    if (a->sec != SEC_USERS || a->user_rows == 0 || a->user_tbl.vp.sel < 0 ||
+        a->user_tbl.vp.sel >= a->user_rows) {
+        (void)snprintf(a->note, sizeof a->note, "users: no user selected");
+        return;
+    }
+    u = &a->users[a->user_order[a->user_tbl.vp.sel]];
+    if (strcmp(u->type, "TSO") == 0) {
+        if (!a->log_on) {
+            (void)snprintf(a->note, sizeof a->note,
+                           "cancel: console not active");
+            return;
+        }
+        a->confirming = true;
+        a->confirm_kind = CFM_CANCEL_USER;
+        (void)snprintf(a->confirm_target, sizeof a->confirm_target, "%s",
+                       u->user);
+        (void)snprintf(a->confirm_msg, sizeof a->confirm_msg,
+                       "issue MVS 'C U=%s' (ASID %u)? [y/N]", u->user,
+                       (unsigned)u->asid);
+    } else if (u->pid > 0) {
+        a->confirming = true;
+        a->confirm_kind = CFM_KILL;
+        a->confirm_pid = u->pid;
+        a->confirm_sig = SIGTERM;
+        (void)snprintf(a->confirm_msg, sizeof a->confirm_msg,
+                       "terminate USS session %s pid %d (SIGTERM)? [y/N]",
+                       u->user, u->pid);
+    }
+}
+
 static const jes_job *spool_selected_job(const app *a) {
     if (!a->have_jjobs || a->sj_rows == 0 || a->sj_tbl.vp.sel < 0 ||
         a->sj_tbl.vp.sel >= a->sj_rows)
@@ -2244,9 +2384,14 @@ static void confirm_exec(app *a) {
                            a->confirm_pid, strerror(errno));
         }
     } else if (k == CFM_CANCEL_AS) {
-        char mvs[32];
+        char mvs[48];
 
         (void)snprintf(mvs, sizeof mvs, "C %s", a->confirm_target);
+        log_cmd(a, mvs);
+    } else if (k == CFM_CANCEL_USER) {
+        char mvs[48];
+
+        (void)snprintf(mvs, sizeof mvs, "C U=%s", a->confirm_target);
         log_cmd(a, mvs);
     } else if (k == CFM_JOB_HOLD || k == CFM_JOB_REL || k == CFM_JOB_CAN ||
                k == CFM_JOB_PURGE) {
@@ -2498,12 +2643,16 @@ static const char *log_at(const app *a, int i) {
 /* The object walk lives in src/mdb.c: it parses bytes from another
  * address space and has a test of its own. */
 #ifdef __MVS__
-static void log_mdb_cb(const char *job, const char *text, void *ctx) {
+static void log_mdb_cb(const char *ts, const char *job, const char *text,
+                       void *ctx) {
     app *a = ctx;
     char line[LOG_COLS];
     int n;
 
-    n = snprintf(line, sizeof line, "%-8s %s", job, text);
+    if (ts != nullptr && ts[0] != '\0')
+        n = snprintf(line, sizeof line, "%-8s %-8s %s", ts, job, text);
+    else
+        n = snprintf(line, sizeof line, "         %-8s %s", job, text);
     if (n < 0)
         return;
     if (n > (int)sizeof line - 1)
@@ -2522,7 +2671,7 @@ static void log_mdb(app *a) {
     n = z->mdb_len < 16 ? z->mdb_len : 16;
     if (n > 0)
         (void)memcpy(a->log_mdb_head, z->mdb, (size_t)n);
-    a->log_parsed += mdb_walk(z->mdb, z->mdb_len, log_mdb_cb, a);
+    a->log_parsed += mdb_walk_ts(z->mdb, z->mdb_len, log_mdb_cb, a);
 }
 
 /* Take the console down.  Called on quit, and safe to call when it was
@@ -2582,6 +2731,8 @@ static void log_start(app *a) {
                 break; /* 0 = activated, >4 = real error; 4 = name in use */
         }
     }
+    a->log_act_rc = z->creq.rc;
+    a->log_act_rsn = z->creq.rsn;
     if (z->creq.rc != 0) {
         if (z->creq.rc == 12 && z->creq.rsn == 4)
             (void)snprintf(a->log_err, sizeof a->log_err,
@@ -2601,15 +2752,18 @@ static void log_start(app *a) {
         return;
     }
     a->log_on = true;
+    a->log_consid = z->creq_consid;
+    (void)snprintf(a->log_name, sizeof a->log_name, "%.8s", z->creq_name);
     a->log_err[0] = '\0';
     {
         char info[LOG_COLS];
         int n = snprintf(info, sizeof info,
-                         "*        console %.8s active (CONSID %08X)",
+                         "*        console %.8s active (CONSID %08X, HARDCOPY)",
                          z->creq_name, z->creq_consid);
         if (n > 0)
             log_put(a, info, n > (int)sizeof info - 1 ? (int)sizeof info - 1 : n);
     }
+    log_poll(a);
 }
 
 /* Drain what is queued.  Bounded: a console burst must not stall a frame,
@@ -2618,12 +2772,14 @@ static void log_start(app *a) {
 static void log_poll(app *a) {
     struct zarena *z;
     int i;
+    bool at_tail;
 
     if (!a->log_on)
         return;
     z = arena_get();
     if (z == nullptr)
         return;
+    at_tail = a->nlog == 0 || a->log_vp.sel >= a->nlog - 1;
     /* QLIMIT bounds the queue at the console end; this bounds the work per
      * refresh, so a burst cannot stall a redraw. */
     z->creq.consid = zmcs_addr(&z->creq_consid);
@@ -2636,7 +2792,7 @@ static void log_poll(app *a) {
         a->log_poll_rc = z->creq.rc;
         a->log_poll_rsn = z->creq.rsn;
         if (z->creq.rc == 8) /* nothing queued */
-            return;
+            break;
         if (z->creq.rc != 0 && z->creq.rc != 4) {
             (void)snprintf(a->log_err, sizeof a->log_err,
                            "MCSOPMSG: rc %d rsn %d", z->creq.rc, z->creq.rsn);
@@ -2645,6 +2801,8 @@ static void log_poll(app *a) {
         }
         log_mdb(a);
     }
+    if (at_tail && a->nlog > 0)
+        a->log_vp.sel = a->nlog - 1;
 }
 
 /* Issue an MVS operator command via MGCRE (SA23-1374 ch. 11) associated
@@ -2698,8 +2856,8 @@ static void log_cmd(app *a, const char *text) {
     n = snprintf(echo, sizeof echo, ">        %s", (const char *)&z->cmd_buf[2]);
     if (n > 0)
         log_put(a, echo, n > (int)sizeof echo - 1 ? (int)sizeof echo - 1 : n);
-    (void)snprintf(a->note, sizeof a->note, "cmd sent: %s (rc %d)",
-                   (const char *)&z->cmd_buf[2], z->creq.rc);
+    (void)snprintf(a->note, sizeof a->note, "cmd sent: %s",
+                   (const char *)&z->cmd_buf[2]);
     /* MGCRE executes asynchronously: wait briefly (up to ~500 ms) so
      * immediate command responses (e.g. D T, D JOBS,ALL) appear without
      * waiting for the next 10 s tick. */
@@ -3384,6 +3542,498 @@ static void sym_detail(tui *t, const app *a, tui_rect r) {
     draw_fields(t, r, f, 2);
 }
 
+static const tui_col user_cols[] = {
+    {"USER", 10, false},    {"TYPE", 5, false},  {"ASID/PID", 10, true},
+    {"LINE", 12, false},    {"FROM", 22, false}, {"SINCE", 10, false},
+};
+
+static void user_since_str(long sec, char *buf, size_t len) {
+    if (sec <= 0) {
+        (void)snprintf(buf, len, "-");
+        return;
+    }
+    time_t tt = (time_t)sec;
+    struct tm tm;
+
+    if (localtime_r(&tt, &tm) == nullptr) {
+        (void)snprintf(buf, len, "-");
+        return;
+    }
+    (void)strftime(buf, len, "%H:%M:%S", &tm);
+}
+
+static void user_cell(void *ctx, int row, int col, char *buf, size_t len) {
+    const app *a = ctx;
+    const online_user *u;
+
+    if (row >= a->user_rows) {
+        buf[0] = '\0';
+        return;
+    }
+    u = &a->users[a->user_order[row]];
+    switch (col) {
+    case 0:
+        (void)snprintf(buf, len, "%s", u->user);
+        break;
+    case 1:
+        (void)snprintf(buf, len, "%s", u->type);
+        break;
+    case 2:
+        if (strcmp(u->type, "TSO") == 0)
+            (void)snprintf(buf, len, "AS%u", u->asid);
+        else
+            (void)snprintf(buf, len, "%d", u->pid);
+        break;
+    case 3:
+        (void)snprintf(buf, len, "%s", u->line);
+        break;
+    case 4:
+        (void)snprintf(buf, len, "%s", u->host);
+        break;
+    default:
+        user_since_str(u->login_sec, buf, len);
+        break;
+    }
+}
+
+static tui_style user_rowstyle(void *ctx, int row) {
+    const app *a = ctx;
+
+    if (row < 0 || row >= a->user_rows)
+        return TUI_PLAIN;
+    return strcmp(a->users[a->user_order[row]].type, "TSO") == 0 ? TUI_ACCENT
+                                                                 : TUI_GOOD;
+}
+
+static void draw_users(tui *t, app *a, tui_rect r) {
+    a->user_tbl.cols = user_cols;
+    a->user_tbl.ncols = (int)(sizeof user_cols / sizeof user_cols[0]);
+    tui_table_draw(t, r, &a->user_tbl, a->user_rows, user_cell, user_rowstyle,
+                   a);
+}
+
+static void user_detail(tui *t, const app *a, tui_rect r) {
+    const online_user *u;
+    char id_s[24], since[16], ascb_s[16], tsb_s[16];
+    field f[7];
+    int n = 0;
+
+    if (a->user_rows == 0 || a->user_tbl.vp.sel < 0 ||
+        a->user_tbl.vp.sel >= a->user_rows) {
+        tui_printf(t, r.x, r.y, r.w, TUI_META, "no online users");
+        return;
+    }
+    u = &a->users[a->user_order[a->user_tbl.vp.sel]];
+    f[n++] = (field){"user", u->user, TUI_ACCENT};
+    f[n++] = (field){"type", u->type,
+                     strcmp(u->type, "TSO") == 0 ? TUI_ACCENT : TUI_GOOD};
+    if (strcmp(u->type, "TSO") == 0) {
+        (void)snprintf(id_s, sizeof id_s, "%u (0x%04X)", u->asid, u->asid);
+        (void)snprintf(ascb_s, sizeof ascb_s, "%08X", (unsigned)u->ascb);
+        (void)snprintf(tsb_s, sizeof tsb_s, "%08X", (unsigned)u->tsb);
+        f[n++] = (field){"asid", id_s, TUI_PLAIN};
+        f[n++] = (field){"ascb", ascb_s, TUI_META};
+        f[n++] = (field){"tsb", tsb_s, TUI_META};
+    } else {
+        (void)snprintf(id_s, sizeof id_s, "%d", u->pid);
+        user_since_str(u->login_sec, since, sizeof since);
+        f[n++] = (field){"pid", id_s, TUI_PLAIN};
+        f[n++] = (field){"line", u->line, TUI_PLAIN};
+        f[n++] = (field){"from", u->host, TUI_PLAIN};
+        f[n++] = (field){"since", since, TUI_META};
+    }
+    draw_fields(t, r, f, n);
+}
+
+/* ---- Line Commands modal & Detail modal for all large object panels ---- */
+
+typedef struct linecmd_item {
+    char key;
+    const char *name;
+    const char *desc;
+} linecmd_item;
+
+static bool panel_has_linecmds(const app *a) {
+    switch (a->sec) {
+    case SEC_JOBS:
+    case SEC_USERS:
+    case SEC_SUBSYS:
+    case SEC_APF:
+    case SEC_LNKLST:
+    case SEC_SYM:
+    case SEC_PS:
+    case SEC_FS:
+        return true;
+    case SEC_SPOOL:
+        return a->spool_lvl < 2;
+    default:
+        return false;
+    }
+}
+
+static int linecmd_list(const app *a, linecmd_item *out, int max) {
+    int n = 0;
+
+    if (a->sec == SEC_SPOOL && a->spool_lvl == 0) {
+        if (n < max) out[n++] = (linecmd_item){'s', "Spool DDs", "Browse job spool datasets"};
+        if (n < max) out[n++] = (linecmd_item){'?', "DDs Modal", "Open spool DDs in popup"};
+        if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full job properties modal"};
+        if (n < max) out[n++] = (linecmd_item){'h', "Hold", "Hold job in JES2 (SSI 85)"};
+        if (n < max) out[n++] = (linecmd_item){'a', "Release", "Release held job (SSI 85)"};
+        if (n < max) out[n++] = (linecmd_item){'c', "Cancel", "Cancel job (SSI 85)"};
+        if (n < max) out[n++] = (linecmd_item){'p', "Purge", "Purge job and output (SSI 85)"};
+        if (n < max) out[n++] = (linecmd_item){'i', "Display", "Issue MVS D J,<name> on console"};
+    } else if (a->sec == SEC_SPOOL && a->spool_lvl == 1) {
+        if (n < max) out[n++] = (linecmd_item){'s', "Read Spool", "Open spool dataset text"};
+        if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full DD properties modal"};
+    } else if (a->sec == SEC_JOBS) {
+        if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full address space detail modal"};
+        if (n < max) out[n++] = (linecmd_item){'?', "Spool DDs", "Open matching JES2 spool DDs"};
+        if (n < max) out[n++] = (linecmd_item){'i', "Display", "Issue MVS D A,<name> on console"};
+        if (n < max) out[n++] = (linecmd_item){'c', "Cancel", "Issue MVS C <name> via console"};
+    } else if (a->sec == SEC_USERS) {
+        if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full online user session modal"};
+        if (n < max) out[n++] = (linecmd_item){'i', "Display", "Issue MVS D TS,<user> on console"};
+        if (n < max) out[n++] = (linecmd_item){'c', "Cancel/Term", "Cancel TSO user or SIGTERM USS"};
+    } else if (a->sec == SEC_SUBSYS) {
+        if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full SSCT/SSVT detail modal"};
+        if (n < max) out[n++] = (linecmd_item){'i', "Display", "Issue MVS D SSI,SUB=<name>,ALL"};
+    } else if (a->sec == SEC_APF) {
+        if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full APF library & LNKLST check"};
+        if (n < max) out[n++] = (linecmd_item){'i', "Display", "Issue MVS D PROG,APF,DSNAME=..."};
+    } else if (a->sec == SEC_LNKLST) {
+        if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full LNKLST & APF status check"};
+        if (n < max) out[n++] = (linecmd_item){'i', "Display", "Issue MVS D PROG,LNKLST"};
+    } else if (a->sec == SEC_SYM) {
+        if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full system symbol value modal"};
+        if (n < max) out[n++] = (linecmd_item){'i', "Display", "Issue MVS D SYMBOLS"};
+    } else if (a->sec == SEC_PS) {
+        if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full process detail modal"};
+        if (n < max) out[n++] = (linecmd_item){'k', "SIGTERM", "Send SIGTERM (graceful stop)"};
+        if (n < max) out[n++] = (linecmd_item){'K', "SIGKILL", "Send SIGKILL (force kill)"};
+    } else if (a->sec == SEC_FS) {
+        if (n < max) out[n++] = (linecmd_item){'d', "Detail", "Full filesystem detail modal"};
+        if (n < max) out[n++] = (linecmd_item){'i', "Display", "Issue MVS D OMVS,F,N=<fsname>"};
+    }
+    return n;
+}
+
+static void selected_item_label(const app *a, char *buf, size_t len) {
+    buf[0] = '\0';
+    if (a->sec == SEC_SPOOL && a->spool_lvl == 0) {
+        const jes_job *j = spool_selected_job(a);
+
+        if (j != nullptr)
+            (void)snprintf(buf, len, "%s (%s)", j->name, j->jobid);
+    } else if (a->sec == SEC_SPOOL && a->spool_lvl == 1 && a->have_jdds &&
+               a->sdd_tbl.vp.sel < a->jdds.ndd) {
+        (void)snprintf(buf, len, "%s", a->jdds.dd[a->sdd_tbl.vp.sel].ddname);
+    } else if (a->sec == SEC_JOBS && a->job_rows > 0 &&
+               a->jobs.vp.sel < a->job_rows) {
+        const zjob *j = &a->sys.job[a->job_order[a->jobs.vp.sel]];
+
+        (void)snprintf(buf, len, "%s (ASID %u)", j->name, j->asid);
+    } else if (a->sec == SEC_USERS && a->user_rows > 0 &&
+               a->user_tbl.vp.sel < a->user_rows) {
+        const online_user *u = &a->users[a->user_order[a->user_tbl.vp.sel]];
+
+        (void)snprintf(buf, len, "%s (%s)", u->user, u->type);
+    } else if (a->sec == SEC_SUBSYS && a->ss_rows > 0 &&
+               a->ss_tbl.vp.sel < a->ss_rows) {
+        (void)snprintf(buf, len, "%s",
+                       a->subsys.sub[a->ss_order[a->ss_tbl.vp.sel]].name);
+    } else if (a->sec == SEC_APF && a->apf_rows > 0 &&
+               a->apf_tbl.vp.sel < a->apf_rows) {
+        (void)snprintf(buf, len, "%s",
+                       a->apf.entry[a->apf_order[a->apf_tbl.vp.sel]].dsn);
+    } else if (a->sec == SEC_LNKLST && a->lnk_rows > 0 &&
+               a->lnk_tbl.vp.sel < a->lnk_rows) {
+        (void)snprintf(buf, len, "%s",
+                       a->lnklst.dsn[a->lnk_order[a->lnk_tbl.vp.sel]]);
+    } else if (a->sec == SEC_SYM && a->sym_rows > 0 &&
+               a->sym_tbl.vp.sel < a->sym_rows) {
+        (void)snprintf(buf, len, "%s",
+                       a->syms.sym[a->sym_order[a->sym_tbl.vp.sel]].name);
+    } else if (a->sec == SEC_PS && a->ps.nproc > 0 &&
+               a->pst.vp.sel < a->ps.nproc) {
+        (void)snprintf(buf, len, "PID %d", a->ps.proc[a->pst.vp.sel].pid);
+    } else if (a->sec == SEC_FS && a->fs.nfs > 0 &&
+               a->fst.vp.sel < a->fs.nfs) {
+        (void)snprintf(buf, len, "%s", a->fs.fs[a->fst.vp.sel].mount);
+    }
+}
+
+static void console_display_cmd(app *a, const char *mvs) {
+    if (!a->log_on)
+        log_start(a);
+    if (!a->log_on) {
+        (void)snprintf(a->note, sizeof a->note, "%s",
+                       a->log_err[0] != '\0' ? a->log_err
+                                             : "console not active");
+        return;
+    }
+    log_cmd(a, mvs);
+    set_sec(a, SEC_LOG);
+    a->pane = 1;
+    if (a->nlog > 0)
+        a->log_vp.sel = a->nlog - 1;
+}
+
+static void open_linecmd_modal(app *a) {
+    if (!panel_has_linecmds(a) || vrows(a) == 0)
+        return;
+    a->detail_modal = false;
+    a->linecmd = true;
+    a->lcmd_sel = 0;
+}
+
+static void exec_linecmd(app *a, char key) {
+    char mvs[96];
+
+    a->linecmd = false;
+    if (key == 'd' || key == 'D') {
+        if (vrows(a) > 0) {
+            if (a->sec == SEC_APF && !a->have_lnklst)
+                lnklst_refresh(a);
+            if (a->sec == SEC_LNKLST && !a->have_apf)
+                apf_refresh(a);
+            a->detail_modal = true;
+        }
+        return;
+    }
+    if (a->sec == SEC_SPOOL && a->spool_lvl == 0) {
+        const jes_job *j = spool_selected_job(a);
+
+        if (key == 's' || key == 'S')
+            spool_open_dds(a);
+        else if (key == '?')
+            spool_open_dds_modal(a);
+        else if (key == 'h' || key == 'H')
+            spool_ask_mod(a, CFM_JOB_HOLD, "hold");
+        else if (key == 'a' || key == 'A')
+            spool_ask_mod(a, CFM_JOB_REL, "release");
+        else if (key == 'c' || key == 'C')
+            spool_ask_mod(a, CFM_JOB_CAN, "cancel");
+        else if (key == 'p' || key == 'P')
+            spool_ask_mod(a, CFM_JOB_PURGE, "purge");
+        else if ((key == 'i' || key == 'I') && j != nullptr) {
+            (void)snprintf(mvs, sizeof mvs, "D J,%s", j->name);
+            console_display_cmd(a, mvs);
+        }
+    } else if (a->sec == SEC_SPOOL && a->spool_lvl == 1) {
+        if (key == 's' || key == 'S')
+            spool_open_file(a);
+    } else if (a->sec == SEC_JOBS) {
+        if (key == '?' || key == 's' || key == 'S')
+            job_open_spool_modal(a);
+        else if (key == 'c' || key == 'C')
+            job_ask_cancel(a);
+        else if ((key == 'i' || key == 'I') && a->job_rows > 0 &&
+                 a->jobs.vp.sel < a->job_rows) {
+            (void)snprintf(mvs, sizeof mvs, "D A,%s",
+                           a->sys.job[a->job_order[a->jobs.vp.sel]].name);
+            console_display_cmd(a, mvs);
+        }
+    } else if (a->sec == SEC_USERS) {
+        if (key == 'c' || key == 'C' || key == 'k')
+            user_ask_action(a);
+        else if ((key == 'i' || key == 'I') && a->user_rows > 0 &&
+                 a->user_tbl.vp.sel < a->user_rows) {
+            const online_user *u =
+                &a->users[a->user_order[a->user_tbl.vp.sel]];
+
+            if (strcmp(u->type, "TSO") == 0)
+                (void)snprintf(mvs, sizeof mvs, "D TS,%s", u->user);
+            else
+                (void)snprintf(mvs, sizeof mvs, "D OMVS,U=%s", u->user);
+            console_display_cmd(a, mvs);
+        }
+    } else if (a->sec == SEC_SUBSYS) {
+        if ((key == 'i' || key == 'I') && a->ss_rows > 0 &&
+            a->ss_tbl.vp.sel < a->ss_rows) {
+            (void)snprintf(mvs, sizeof mvs, "D SSI,SUB=%s,ALL",
+                           a->subsys.sub[a->ss_order[a->ss_tbl.vp.sel]].name);
+            console_display_cmd(a, mvs);
+        }
+    } else if (a->sec == SEC_APF) {
+        if ((key == 'i' || key == 'I') && a->apf_rows > 0 &&
+            a->apf_tbl.vp.sel < a->apf_rows) {
+            (void)snprintf(
+                mvs, sizeof mvs, "D PROG,APF,DSNAME=%s",
+                a->apf.entry[a->apf_order[a->apf_tbl.vp.sel]].dsn);
+            console_display_cmd(a, mvs);
+        }
+    } else if (a->sec == SEC_LNKLST) {
+        if (key == 'i' || key == 'I')
+            console_display_cmd(a, "D PROG,LNKLST");
+    } else if (a->sec == SEC_SYM) {
+        if (key == 'i' || key == 'I')
+            console_display_cmd(a, "D SYMBOLS");
+    } else if (a->sec == SEC_PS) {
+        if (key == 'k')
+            ps_ask_kill(a, SIGTERM);
+        else if (key == 'K')
+            ps_ask_kill(a, SIGKILL);
+    } else if (a->sec == SEC_FS) {
+        if ((key == 'i' || key == 'I') && a->fs.nfs > 0 &&
+            a->fst.vp.sel < a->fs.nfs) {
+            (void)snprintf(mvs, sizeof mvs, "D OMVS,F,N=%s",
+                           a->fs.fs[a->fst.vp.sel].fsname);
+            console_display_cmd(a, mvs);
+        }
+    }
+}
+
+/* Default action on s, Enter, or double-click on a row. */
+static void panel_default_action(app *a, int w, int h) {
+    if (a->sec == SEC_STORAGE) {
+        if (a->pane == 0)
+            a->sto_open = !a->sto_open;
+        else
+            set_sec(a, a->kv_vp.sel < 4 ? a->kv_vp.sel : SEC_CSA);
+        return;
+    }
+    if (a->sec <= SEC_PVT && vrows(a) > 0) {
+        if (panes_of(w, h).side)
+            a->pane = 1;
+        else {
+            a->popup = true;
+            a->tcb_popup = folded(a);
+        }
+        return;
+    }
+    if (a->sec == SEC_SPOOL) {
+        if (a->spool_lvl == 0)
+            spool_open_dds(a);
+        else if (a->spool_lvl == 1)
+            spool_open_file(a);
+        return;
+    }
+    if (panel_has_linecmds(a) && vrows(a) > 0) {
+        exec_linecmd(a, 'd');
+        return;
+    }
+    if (a->pane == 0)
+        a->pane = 1;
+}
+
+static void draw_linecmd_modal(tui *t, const app *a) {
+    linecmd_item items[12];
+    int n = linecmd_list(a, items, 12);
+    char label[64], title[96];
+    tui_rect body;
+
+    if (n == 0)
+        return;
+    selected_item_label(a, label, sizeof label);
+    if (label[0] != '\0')
+        (void)snprintf(title, sizeof title, "LINE COMMANDS: %s", label);
+    else
+        (void)snprintf(title, sizeof title, "LINE COMMANDS: %s",
+                       sec_names[a->sec]);
+    body = tui_modal_open(t, 64, n + 4, title,
+                          "Key/Enter=run  j/k=move  ESC/q=cancel");
+    if (body.w <= 0 || body.h <= 0)
+        return;
+    for (int i = 0; i < n && i < body.h; i++) {
+        bool on = i == a->lcmd_sel;
+        int y = body.y + i;
+
+        if (on)
+            tui_fill(t, body.x, y, body.w, 1, ' ', TUI_TAB_ON);
+        tui_printf(t, body.x + 1, y, 3, on ? TUI_TAB_ON : TUI_KEYCAP, " %c ",
+                   items[i].key);
+        tui_printf(t, body.x + 5, y, 13, on ? TUI_TAB_ON : TUI_ACCENT, "%-12s",
+                   items[i].name);
+        tui_printf(t, body.x + 19, y, body.w - 20, on ? TUI_TAB_ON : TUI_PLAIN,
+                   "%s", items[i].desc);
+    }
+}
+
+static void draw_detail_modal(tui *t, const app *a) {
+    char label[64], title[96];
+    tui_rect body;
+
+    selected_item_label(a, label, sizeof label);
+    if (label[0] != '\0')
+        (void)snprintf(title, sizeof title, "%s DETAIL: %s", sec_names[a->sec],
+                       label);
+    else
+        (void)snprintf(title, sizeof title, "%s DETAIL", sec_names[a->sec]);
+    body = tui_modal_open(t, t->w - 10 > 74 ? 74 : t->w - 6, 16, title,
+                          "x=line cmds  ESC/Enter/q=close");
+    if (body.w <= 0 || body.h <= 0)
+        return;
+    if (a->sec == SEC_APF && a->apf_rows > 0 &&
+        a->apf_tbl.vp.sel < a->apf_rows) {
+        const zapf_entry *e = &a->apf.entry[a->apf_order[a->apf_tbl.vp.sel]];
+        bool in_lnk = false;
+        char seq[24];
+        field f[5];
+
+        if (a->have_lnklst) {
+            for (int i = 0; i < a->lnklst.ndsn; i++)
+                if (strcmp(a->lnklst.dsn[i], e->dsn) == 0) {
+                    in_lnk = true;
+                    break;
+                }
+        }
+        (void)snprintf(seq, sizeof seq, "%d of %d",
+                       a->apf_order[a->apf_tbl.vp.sel] + 1, a->apf.nentry);
+        f[0] = (field){"dataset", e->dsn, TUI_ACCENT};
+        f[1] = (field){"volume", e->vol, e->sms ? TUI_GOOD : TUI_PLAIN};
+        f[2] = (field){"sms", e->sms ? "yes (SMS managed)" : "no", TUI_PLAIN};
+        f[3] = (field){"lnklst",
+                       a->have_lnklst ? (in_lnk ? "yes (in active LNKLST)" : "no")
+                                      : "n/a",
+                       in_lnk ? TUI_GOOD : TUI_META};
+        f[4] = (field){"entry", seq, TUI_META};
+        draw_fields(t, body, f, 5);
+        return;
+    }
+    if (a->sec == SEC_LNKLST && a->lnk_rows > 0 &&
+        a->lnk_tbl.vp.sel < a->lnk_rows) {
+        const char *dsn = a->lnklst.dsn[a->lnk_order[a->lnk_tbl.vp.sel]];
+        const zapf_entry *ae = nullptr;
+        char seq[24], apfs[32];
+        field f[3];
+
+        if (a->have_apf) {
+            for (int i = 0; i < a->apf.nentry; i++)
+                if (strcmp(a->apf.entry[i].dsn, dsn) == 0) {
+                    ae = &a->apf.entry[i];
+                    break;
+                }
+        }
+        (void)snprintf(seq, sizeof seq, "%d of %d",
+                       a->lnk_order[a->lnk_tbl.vp.sel] + 1, a->lnklst.ndsn);
+        if (ae != nullptr)
+            (void)snprintf(apfs, sizeof apfs, "yes (%s)", ae->vol);
+        else
+            (void)snprintf(apfs, sizeof apfs, "%s",
+                           a->have_apf ? "no" : "n/a");
+        f[0] = (field){"dataset", dsn, TUI_ACCENT};
+        f[1] = (field){"order", seq, TUI_PLAIN};
+        f[2] = (field){"apf", apfs, ae != nullptr ? TUI_GOOD : TUI_META};
+        draw_fields(t, body, f, 3);
+        return;
+    }
+    if (a->sec == SEC_JOBS)
+        job_detail(t, a, body);
+    else if (a->sec == SEC_SPOOL)
+        spool_detail(t, a, body);
+    else if (a->sec == SEC_USERS)
+        user_detail(t, a, body);
+    else if (a->sec == SEC_SUBSYS)
+        subsys_detail(t, a, body);
+    else if (a->sec == SEC_SYM)
+        sym_detail(t, a, body);
+    else if (a->sec == SEC_PS)
+        ps_detail(t, a, body);
+    else if (a->sec == SEC_FS)
+        fs_detail(t, a, body);
+}
+
 static void detail_pane(tui *t, const app *a, tui_rect r) {
     if (a->sec == SEC_STORAGE)
         overview_detail(t, a, r);
@@ -3407,6 +4057,8 @@ static void detail_pane(tui *t, const app *a, tui_rect r) {
         lnklst_detail(t, a, r);
     else if (a->sec == SEC_SYM)
         sym_detail(t, a, r);
+    else if (a->sec == SEC_USERS)
+        user_detail(t, a, r);
     else
         log_detail(t, a, r);
 }
@@ -3436,20 +4088,24 @@ static void draw_overview(tui *t, app *a, tui_rect r) {
 static const char *panel_action_bar(const app *a) {
     switch (a->sec) {
     case SEC_JOBS:
-        return "Keys: [c]Cancel  [?]Spool DDs  [s/S]Sort  [/]Filter  [H]Help";
+        return "Keys: [Enter/s]Detail  [x]Line Cmds  [?]Spool  [c]Cancel  [o/O]Sort  [/]Filter";
     case SEC_SPOOL:
         if (a->spool_lvl == 0)
-            return "Keys: [Enter/?/s]DDs  [h]Hold  [a]Rel  [c]Can  [p]Purge  [/]Filter";
+            return "Keys: [Enter/s]DDs  [x]Line Cmds  [h]Hold  [a]Rel  [c]Can  [p]Purge  [/]Filter";
         return nullptr; /* lvl 1 & 2 draw their own job/DD header bar */
+    case SEC_USERS:
+        return "Keys: [Enter/s]Detail  [x]Line Cmds  [i]Display  [c]Cancel  [/]Filter  [r]Refresh";
     case SEC_PS:
-        return "Keys: [K]Kill(SIGTERM)  [X]Kill(SIGKILL)  [r]Refresh  [?]Help";
+        return "Keys: [Enter/s]Detail  [x]Line Cmds  [K]SIGTERM  [X]SIGKILL  [r]Refresh";
+    case SEC_FS:
+        return "Keys: [Enter/s]Detail  [x]Line Cmds  [i]D OMVS  [r]Refresh  [?]Help";
     case SEC_LOG:
         return "Keys: [/]Issue MVS cmd  [j/k/G]Scroll  [r]Poll  [?]Help";
     case SEC_SUBSYS:
     case SEC_APF:
     case SEC_LNKLST:
     case SEC_SYM:
-        return "Keys: [/]Filter  [r]Refresh  [?]Help";
+        return "Keys: [Enter/s]Detail  [x]Line Cmds  [i]MVS Display  [/]Filter  [r]Refresh";
     case SEC_PVT:
         return "Keys: [s/S]Sort  [/]Filter  [t]Fold TCBs  [Enter]Detail  [?]Help";
     case SEC_CSA:
@@ -3491,6 +4147,8 @@ static void draw_middle(tui *t, app *a, tui_rect r) {
         draw_lnklst(t, a, r);
     else if (a->sec == SEC_SYM)
         draw_syms(t, a, r);
+    else if (a->sec == SEC_USERS)
+        draw_users(t, a, r);
     else
         draw_rows(t, a, r);
 }
@@ -3512,14 +4170,14 @@ typedef struct secrow {
  * moves. */
 static int sec_rows(const app *a, secrow *rows, int max) {
     static const char *const flat[] = {
-        "system",    "addr spaces", "jobs",       "console",
-        "subsystems","apf list",    "linklist",   "symbols",
-        "processes", "file systems","paging",
+        "system",       "addr spaces", "jobs",       "console",
+        "online users", "subsystems",  "apf list",   "linklist",
+        "symbols",      "processes",   "file systems","paging",
     };
     static const int flat_sec[] = {
         SEC_SYSTEM, SEC_JOBS,   SEC_SPOOL,  SEC_LOG,
-        SEC_SUBSYS, SEC_APF,    SEC_LNKLST, SEC_SYM,
-        SEC_PS,     SEC_FS,     SEC_PAGING,
+        SEC_USERS,  SEC_SUBSYS, SEC_APF,    SEC_LNKLST,
+        SEC_SYM,    SEC_PS,     SEC_FS,     SEC_PAGING,
     };
     int n = 0, top = 0;
 
@@ -3685,6 +4343,7 @@ static void view(void *model, tui *t) {
     tui_viewport_clamp(&a->apf_tbl.vp, a->apf_rows, mh);
     tui_viewport_clamp(&a->lnk_tbl.vp, a->lnk_rows, mh);
     tui_viewport_clamp(&a->sym_tbl.vp, a->sym_rows, mh);
+    tui_viewport_clamp(&a->user_tbl.vp, a->user_rows, mh);
     tui_viewport_clamp(&a->kv_vp, vrows(a), mh);
 
     box(t, p.left, "SECTIONS", a->pane == 0);
@@ -3697,6 +4356,10 @@ static void view(void *model, tui *t) {
     }
     if (a->popup)
         draw_popup(t, a);
+    if (a->detail_modal)
+        draw_detail_modal(t, a);
+    if (a->linecmd)
+        draw_linecmd_modal(t, a);
     if (a->spool_modal > 0)
         draw_spool_modal(t, a);
     if (a->help)
@@ -3706,17 +4369,9 @@ static void view(void *model, tui *t) {
         tui_fill(t, 0, t->h - 2, t->w, 1, ' ', TUI_BAR);
         tui_printf(t, 1, t->h - 2, t->w - 2, TUI_WARN, "%s", a->confirm_msg);
     } else if (a->linecmd) {
-        const char *hint =
-            a->sec == SEC_PS
-                ? "line cmd (PS): k=SIGTERM  K=SIGKILL  ESC=cancel"
-            : a->sec == SEC_SPOOL && a->spool_lvl == 0
-                ? "line cmd (SPOOL): s/?=DDs h=hold a=release c=cancel p=purge"
-            : a->sec == SEC_SPOOL && a->spool_lvl == 1
-                ? "line cmd (DD): s=browse spool file  ESC=cancel"
-                : "line cmd (JOBS): ?=spool DDs  c=cancel via console  ESC=cancel";
-
         tui_fill(t, 0, t->h - 2, t->w, 1, ' ', TUI_BAR);
-        tui_printf(t, 1, t->h - 2, t->w - 2, TUI_ACCENT, "%s", hint);
+        tui_printf(t, 1, t->h - 2, t->w - 2, TUI_ACCENT,
+                   "Line commands: press key or j/k + Enter  (ESC cancels)");
     } else if (a->commanding) {
         draw_cmd_hint(t, a);
     } else if (a->filtering) {
@@ -3800,11 +4455,19 @@ static void usage(FILE *f) {
         "  -h  this text\n");
 }
 
+static int64_t now_ms(void) {
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 static void wheel(app *a, int dir, int height) {
     tui_viewport_move(vp_of(a), dir, vrows(a), height);
 }
 
-/** @brief A section, an object, the wheel. */
+/** @brief A section, an object, double-click, right-click, the wheel. */
 static bool mouse_event(tui_app *ui, const tui_msg *m) {
     app *a = ui->model;
     const tui_mouse *mo = &m->mouse;
@@ -3828,9 +4491,9 @@ static bool mouse_event(tui_app *ui, const tui_msg *m) {
         }
         return true;
     }
-    if (mo->release || mo->button != 0)
+    if (mo->release || (mo->button != 0 && mo->button != 2))
         return false;
-    if (mo->y == m->h - 1) {
+    if (mo->y == m->h - 1 && mo->button == 0) {
         a->filtering = false;
         a->commanding = true;
         a->cin.focus = true;
@@ -3839,7 +4502,7 @@ static bool mouse_event(tui_app *ui, const tui_msg *m) {
     /* A click on the panes takes the keys back from the command line. */
     a->commanding = false;
     a->cin.focus = false;
-    if (tui_rect_hit(p.left, mo->x, mo->y)) {
+    if (mo->button == 0 && tui_rect_hit(p.left, mo->x, mo->y)) {
         secrow rows[SEC_COUNT + 1];
         int n = sec_rows(a, rows, SEC_COUNT + 1);
         int i = a->sec_vp.top + (mo->y - pane_body(p.left).y);
@@ -3847,6 +4510,7 @@ static bool mouse_event(tui_app *ui, const tui_msg *m) {
         if (i < 0 || i >= n)
             return false;
         a->pane = 0;
+        a->last_click_ms = 0;
         set_sec(a, rows[i].sec);
         return true;
     }
@@ -3858,7 +4522,7 @@ static bool mouse_event(tui_app *ui, const tui_msg *m) {
     row = panel_action_bar(a) != nullptr ? 1 : 0;
     if (a->sec <= SEC_PVT || a->sec == SEC_JOBS || a->sec == SEC_PS ||
         a->sec == SEC_FS || a->sec == SEC_SUBSYS || a->sec == SEC_APF ||
-        a->sec == SEC_LNKLST || a->sec == SEC_SYM ||
+        a->sec == SEC_LNKLST || a->sec == SEC_SYM || a->sec == SEC_USERS ||
         (a->sec == SEC_SPOOL && a->spool_lvl < 2))
         row++;
     if (a->sec == SEC_SPOOL && a->spool_lvl > 0)
@@ -3866,8 +4530,29 @@ static bool mouse_event(tui_app *ui, const tui_msg *m) {
     if (mo->y < body.y + row)
         return true;
     row = vp_of(a)->top + (mo->y - body.y - row);
-    if (row < vrows(a))
-        vp_of(a)->sel = row;
+    if (row < 0 || row >= vrows(a))
+        return true;
+    vp_of(a)->sel = row;
+    if (mo->button == 2) {
+        open_linecmd_modal(a);
+        return true;
+    }
+    /* Double-click on the same row within 450 ms runs the default action. */
+    {
+        int64_t tnow = now_ms();
+
+        if (a->last_click_ms > 0 && tnow - a->last_click_ms <= 450 &&
+            a->last_click_sec == a->sec &&
+            a->last_click_lvl == a->spool_lvl && a->last_click_row == row) {
+            a->last_click_ms = 0;
+            panel_default_action(a, m->w, m->h);
+        } else {
+            a->last_click_ms = tnow;
+            a->last_click_sec = a->sec;
+            a->last_click_lvl = a->spool_lvl;
+            a->last_click_row = row;
+        }
+    }
     return true;
 }
 
@@ -3889,6 +4574,72 @@ static bool update(tui_app *ui, const tui_msg *m) {
         }
         return true;
     }
+    if (a->detail_modal) {
+        if (m->type == TUI_MSG_TICK) {
+            if (!a->paused)
+                log_poll(a);
+            return true;
+        }
+        if (m->type == TUI_MSG_RESIZE)
+            return true;
+        if (m->type == TUI_MSG_KEY) {
+            if (m->key == 'x') {
+                open_linecmd_modal(a);
+                return true;
+            }
+            if (m->key == TUI_KEY_ESC || m->key == 'q' || m->key == '\r' ||
+                m->key == '\n' || m->key == 0x03)
+                a->detail_modal = false;
+            return true;
+        }
+        if (m->type == TUI_MSG_MOUSE && !m->mouse.release &&
+            m->mouse.button == 0) {
+            a->detail_modal = false;
+            return true;
+        }
+        return false;
+    }
+    if (a->linecmd) {
+        linecmd_item items[12];
+        int n = linecmd_list(a, items, 12);
+
+        if (m->type == TUI_MSG_TICK) {
+            if (!a->paused)
+                log_poll(a);
+            return true;
+        }
+        if (m->type == TUI_MSG_RESIZE)
+            return true;
+        if (m->type == TUI_MSG_KEY) {
+            if (m->key == TUI_KEY_ESC || m->key == 'q' || m->key == 0x03) {
+                a->linecmd = false;
+                return true;
+            }
+            if (m->key == TUI_KEY_UP || m->key == 'k') {
+                if (n > 0)
+                    a->lcmd_sel = (a->lcmd_sel - 1 + n) % n;
+                return true;
+            }
+            if (m->key == TUI_KEY_DOWN || m->key == 'j') {
+                if (n > 0)
+                    a->lcmd_sel = (a->lcmd_sel + 1) % n;
+                return true;
+            }
+            if ((m->key == '\r' || m->key == '\n') && n > 0 &&
+                a->lcmd_sel >= 0 && a->lcmd_sel < n) {
+                exec_linecmd(a, items[a->lcmd_sel].key);
+                return true;
+            }
+            for (int i = 0; i < n; i++) {
+                if (m->key == (unsigned char)items[i].key) {
+                    exec_linecmd(a, items[i].key);
+                    return true;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
     if (a->spool_modal > 0) {
         int mh = m->h > 8 ? m->h - 6 : 4;
 
@@ -3909,6 +4660,28 @@ static bool update(tui_app *ui, const tui_msg *m) {
                 else
                     tui_viewport_move(&a->sp_vp, dir, a->jspool.nline, mh);
                 return true;
+            }
+            if (a->spool_modal == 1 && !m->mouse.release &&
+                m->mouse.button == 0) {
+                int top_y = 4; /* modal border + table header */
+                int r = a->sdd_tbl.vp.top + (m->mouse.y - top_y);
+
+                if (r >= 0 && r < a->jdds.ndd) {
+                    int64_t tnow = now_ms();
+
+                    a->sdd_tbl.vp.sel = r;
+                    if (a->last_click_ms > 0 && tnow - a->last_click_ms <= 450 &&
+                        a->last_click_sec == -99 && a->last_click_row == r) {
+                        a->last_click_ms = 0;
+                        if (spool_load_file(a))
+                            a->spool_modal = 2;
+                    } else {
+                        a->last_click_ms = tnow;
+                        a->last_click_sec = -99;
+                        a->last_click_row = r;
+                    }
+                    return true;
+                }
             }
             return false;
         }
@@ -3975,36 +4748,6 @@ static bool update(tui_app *ui, const tui_msg *m) {
         }
         return true;
     }
-    if (a->linecmd) {
-        a->linecmd = false;
-        if (a->sec == SEC_PS) {
-            if (m->key == 'k')
-                ps_ask_kill(a, SIGTERM);
-            else if (m->key == 'K')
-                ps_ask_kill(a, SIGKILL);
-        } else if (a->sec == SEC_JOBS) {
-            if (m->key == '?' || m->key == 's' || m->key == 'S')
-                job_open_spool_modal(a);
-            else if (m->key == 'c' || m->key == 'C')
-                job_ask_cancel(a);
-        } else if (a->sec == SEC_SPOOL) {
-            if (a->spool_lvl == 0) {
-                if (m->key == 's' || m->key == 'S' || m->key == '?')
-                    spool_open_dds(a);
-                else if (m->key == 'h' || m->key == 'H')
-                    spool_ask_mod(a, CFM_JOB_HOLD, "hold");
-                else if (m->key == 'a' || m->key == 'A')
-                    spool_ask_mod(a, CFM_JOB_REL, "release");
-                else if (m->key == 'c' || m->key == 'C')
-                    spool_ask_mod(a, CFM_JOB_CAN, "cancel");
-                else if (m->key == 'p' || m->key == 'P')
-                    spool_ask_mod(a, CFM_JOB_PURGE, "purge");
-            } else if (a->spool_lvl == 1 && (m->key == 's' || m->key == 'S')) {
-                spool_open_file(a);
-            }
-        }
-        return true;
-    }
 
     if (a->filtering || a->commanding) {
         tui_input *in = a->filtering ? &a->fin : &a->cin;
@@ -4056,10 +4799,16 @@ static bool update(tui_app *ui, const tui_msg *m) {
         in->focus = true;
         return true;
     }
-    if (m->key == 'x' &&
-        (a->sec == SEC_PS || a->sec == SEC_JOBS ||
-         (a->sec == SEC_SPOOL && a->spool_lvl < 2))) {
-        a->linecmd = true;
+    if (m->key == 'x' && panel_has_linecmds(a)) {
+        open_linecmd_modal(a);
+        return true;
+    }
+    if (m->key == 's' && panel_has_linecmds(a)) {
+        panel_default_action(a, m->w, m->h);
+        return true;
+    }
+    if (m->key == 'i' && panel_has_linecmds(a) && a->sec != SEC_PS) {
+        exec_linecmd(a, 'i');
         return true;
     }
     if (m->key == 'K' && a->sec == SEC_PS) {
@@ -4070,7 +4819,7 @@ static bool update(tui_app *ui, const tui_msg *m) {
         ps_ask_kill(a, SIGKILL);
         return true;
     }
-    /* Direct SDSF-style row keys on JOBS (SEC_SPOOL) and ADDR SPACES. */
+    /* Direct SDSF-style row keys on JOBS (SEC_SPOOL), ADDR SPACES, USERS. */
     if (a->sec == SEC_SPOOL && a->spool_lvl == 0) {
         if (m->key == 'h') {
             spool_ask_mod(a, CFM_JOB_HOLD, "hold");
@@ -4088,21 +4837,13 @@ static bool update(tui_app *ui, const tui_msg *m) {
             spool_ask_mod(a, CFM_JOB_PURGE, "purge");
             return true;
         }
-        if (m->key == 's') {
-            spool_open_dds(a);
-            return true;
-        }
-    }
-    if (a->sec == SEC_SPOOL && a->spool_lvl == 1 && m->key == 's') {
-        spool_open_file(a);
-        return true;
     }
     if (a->sec == SEC_JOBS && m->key == 'c') {
         job_ask_cancel(a);
         return true;
     }
-    if (m->key == 'o' && a->sec == SEC_JOBS) {
-        job_open_spool_modal(a);
+    if (a->sec == SEC_USERS && m->key == 'c') {
+        user_ask_action(a);
         return true;
     }
     if ((m->key == TUI_KEY_ESC || m->key == TUI_KEY_BS ||
@@ -4150,6 +4891,8 @@ static bool update(tui_app *ui, const tui_msg *m) {
             lnklst_refresh(a);
         if (a->sec == SEC_SYM)
             syms_refresh(a);
+        if (a->sec == SEC_USERS)
+            users_refresh(a);
         return true;
     }
     if (m->key == '+' || m->key == '=') {
@@ -4220,51 +4963,23 @@ static bool update(tui_app *ui, const tui_msg *m) {
         sec_step(a, m->key == TUI_KEY_DOWN ? 1 : -1);
         return true;
     }
-    if ((m->key == 's' || m->key == 'S') &&
-        (a->sec <= SEC_PVT || a->sec == SEC_JOBS)) {
-        bool sto = a->sec <= SEC_PVT;
-        int *key = sto ? &a->sub_sort : &a->job_sort;
-        int *dir = sto ? &a->sub_dir : &a->job_dir;
-        int n = sto ? SS_COUNT : JS_COUNT;
-
+    if ((m->key == 's' || m->key == 'S') && a->sec <= SEC_PVT) {
         if (m->key == 's')
-            *key = (*key + 1) % n;
+            a->sub_sort = (a->sub_sort + 1) % SS_COUNT;
         else
-            *dir = -*dir;
+            a->sub_dir = -a->sub_dir;
+        return true;
+    }
+    if ((m->key == 'o' || m->key == 'O') && a->sec == SEC_JOBS) {
+        if (m->key == 'o')
+            a->job_sort = (a->job_sort + 1) % JS_COUNT;
+        else
+            a->job_dir = -a->job_dir;
         return true;
     }
     if (m->key == '\r' || m->key == '\n') {
-        if (a->sec == SEC_STORAGE) {
-            if (a->pane == 0)
-                a->sto_open = !a->sto_open;
-            else
-                set_sec(a, a->kv_vp.sel < 4 ? a->kv_vp.sel : SEC_CSA);
-            return true;
-        }
-        if (a->sec <= SEC_PVT && vrows(a) > 0) {
-            if (panes_of(m->w, m->h).side)
-                a->pane = 1; /* the detail pane is already open */
-            else {
-                a->popup = true;
-                a->tcb_popup = folded(a);
-            }
-            return true;
-        }
-        if (a->sec == SEC_JOBS && a->pane == 1) {
-            job_open_spool_modal(a);
-            return true;
-        }
-        if (a->sec == SEC_SPOOL && a->pane == 1) {
-            if (a->spool_lvl == 0)
-                spool_open_dds(a);
-            else if (a->spool_lvl == 1)
-                spool_open_file(a);
-            return true;
-        }
-        if (a->pane == 0) {
-            a->pane = 1;
-            return true;
-        }
+        panel_default_action(a, m->w, m->h);
+        return true;
     }
 
     height = pane_body(panes_of(m->w, m->h).mid).h;
@@ -4312,6 +5027,9 @@ static void run_tui(int interval) {
         (void)fprintf(stderr, "ztop: -d needs a terminal\n");
         exit(1);
     }
+    /* Activate EMCS immediately so real system log streams from launch. */
+    if (console_opt)
+        log_start(&a);
     collect(&a);
 
     memset(&ta, 0, sizeof ta);

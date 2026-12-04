@@ -130,6 +130,7 @@ bool zsys_read(zsys *z) {
             continue; /* ASID is free */
         j->ascb = (uint32_t)ptr31(entry);
         j->asid = rd16(ptr31(entry) + 0x24);
+        j->tsb = rd32(ptr31(entry) + 0x3C); /* ASCBTSB: non-zero for TSO */
         /* ASCBJBNI (X'AC') is the job name of an initiated program, i.e. a
          * batch job; ASCBJBNS (X'B0') is the name a start, mount or logon
          * gave.  A batch job has only the former, so preferring BNS would

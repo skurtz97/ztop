@@ -37,11 +37,22 @@ bool mdb_line(const char *mdb, int len, char *job, size_t joblen, char *text,
 /** Callback invoked once per text object (type 4) in an MDB (handles MLWTOs). */
 typedef void (*mdb_line_fn)(const char *job, const char *text, void *ctx);
 
+/** Callback with MDBG timestamp (HH.MM.SS at +8), job name (+48), and text. */
+typedef void (*mdb_line_ts_fn)(const char *ts, const char *job,
+                               const char *text, void *ctx);
+
 /**
  * @brief Walk every text object in an MDB copy (multi-line WTO support).
  *
  * @return number of text lines emitted
  */
 int mdb_walk(const char *mdb, int len, mdb_line_fn fn, void *ctx);
+
+/**
+ * @brief Walk every text object in an MDB copy, also extracting MDBGTIMH (+8).
+ *
+ * @return number of text lines emitted
+ */
+int mdb_walk_ts(const char *mdb, int len, mdb_line_ts_fn fn, void *ctx);
 
 #endif /* ZTOP_MDB_H */

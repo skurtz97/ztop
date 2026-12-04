@@ -26,6 +26,7 @@ enum {
 typedef struct zjob {
     unsigned int asid;
     uint32_t ascb;
+    uint32_t tsb; /**< ASCBTSB (+0x3C): non-zero for TSO/E users */
     char name[9];
 } zjob;
 
