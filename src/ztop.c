@@ -1118,6 +1118,10 @@ enum {
     MB_ROWACT = (1u << SEC_PS) | (1u << SEC_FS) | (1u << SEC_JOBS) |
                 (1u << SEC_SPOOL) | (1u << SEC_SUBSYS) | (1u << SEC_APF) |
                 (1u << SEC_LNKLST) | (1u << SEC_SYM) | (1u << SEC_USERS),
+    MB_DISPLAY = (1u << SEC_FS) | (1u << SEC_JOBS) | (1u << SEC_SPOOL) |
+                 (1u << SEC_SUBSYS) | (1u << SEC_APF) | (1u << SEC_LNKLST) |
+                 (1u << SEC_SYM) | (1u << SEC_USERS),
+    MB_SCROLL = ((1u << SEC_COUNT) - 1) & ~(1u << SEC_SYSTEM),
     MB_ALL = (1u << SEC_COUNT) - 1,
 };
 
@@ -1133,17 +1137,19 @@ static const tui_binding keymap[] = {
     {"x", "line cmds", "panes", MB_ROWACT, true},
     {":", "command", "panes", MB_ALL, true},
     /* moving */
-    {"j k", "up / down", "moving", MB_ALL, false},
-    {"PgUp PgDn", "page", "moving", MB_ALL, false},
-    {"g G", "top / bottom", "moving", MB_ALL, false},
+    {"j k", "up / down", "moving", MB_SCROLL, false},
+    {"PgUp PgDn", "page", "moving", MB_SCROLL, false},
+    {"g G", "top / bottom", "moving", MB_SCROLL, false},
     {"s S", "sort / rev", "moving", MB_STORAGE, true},
     {"o O", "sort / rev", "moving", 1u << SEC_JOBS, false},
     {"/", "filter", "moving", MB_FILTERABLE, true},
     {"t", "fold TCBs", "moving", MB_FOLD, false},
     /* SDSF-style row actions */
+    {"?", "spool DDs", "actions", (1u << SEC_JOBS) | MB_SPOOL, false},
     {"h a", "hold / rel", "actions", MB_SPOOL, false},
     {"c p", "cancel / prg", "actions", MB_SPOOL, false},
-    {"c / ?", "cancel / DDs", "actions", 1u << SEC_JOBS, false},
+    {"c", "cancel", "actions", (1u << SEC_JOBS) | (1u << SEC_USERS), false},
+    {"i", "MVS display", "actions", MB_DISPLAY, false},
     {"K / X", "TERM / KILL", "actions", MB_PS, false},
     {"/", "MVS cmd", "actions", MB_LOG, true},
     /* the screen */
@@ -1824,8 +1830,11 @@ static void draw_popup(tui *t, app *a) {
                    "any key closes");
 }
 
-static void draw_help(tui *t) {
-    tui_keymap_help(t, keymap, KEYMAP_COUNT, "keys");
+static void draw_help(tui *t, const app *a) {
+    char title[48];
+
+    (void)snprintf(title, sizeof title, "KEYS: %s", sec_names[a->sec]);
+    tui_keymap_help_tab(t, keymap, KEYMAP_COUNT, a->sec, title);
 }
 
 /* Switch section, and do what that section costs to open: a USS read, or
@@ -4620,7 +4629,7 @@ static void view(void *model, tui *t) {
     if (a->spool_modal > 0)
         draw_spool_modal(t, a);
     if (a->help)
-        draw_help(t);
+        draw_help(t, a);
     status_right(a, right_text, sizeof right_text);
     if (a->confirming) {
         tui_fill(t, 0, t->h - 2, t->w, 1, ' ', TUI_BAR);
