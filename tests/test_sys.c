@@ -129,6 +129,20 @@ int main(void) {
     test_subsys();
     test_lnklst_sym_apf();
 
+    /* PCCACPID parsing and IBM Z machine model lookup. */
+    {
+        char ser[7], typ[5];
+
+        assert(zsys_parse_cpuid("FF0123453932", ser, sizeof ser, typ,
+                                sizeof typ));
+        assert(strcmp(ser, "012345") == 0);
+        assert(strcmp(typ, "3932") == 0);
+        assert(strcmp(zsys_model_name(typ), "IBM z16") == 0);
+        assert(strcmp(zsys_model_name("8561"), "IBM z15") == 0);
+        assert(strcmp(zsys_model_name("9999"), "") == 0);
+        assert(!zsys_parse_cpuid("SHORT", ser, sizeof ser, typ, sizeof typ));
+    }
+
     (void)printf("test_sys: ok\n");
     return 0;
 }
