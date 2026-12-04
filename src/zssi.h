@@ -18,6 +18,7 @@ enum zssi_op {
     ZSSI_REQ = 0, /**< IEFSSREQ on 31-bit SSOB at ptr */
     ZSSI_MOD = 1, /**< SSI 85 IAZSSJM job modify (hold/release/cancel/purge) */
     ZSSI_DYN = 2, /**< DYNALLOC (SVC 99) on 31-bit S99RB at ptr */
+    ZSSI_APF = 3, /**< CSVAPF REQUEST=LIST (ptr=ansarea, act=anslen, rbptr=pl) */
 };
 
 /** Actions for ZSSI_MOD (IAZSSJM SSJMTYPE, SYS1.MACLIB(IAZSSJM)). */

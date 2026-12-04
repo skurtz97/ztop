@@ -41,6 +41,66 @@ static void test_subsys(void) {
     assert(!zsubsys_parse(raw, 20, 0x1000u, "JES2", &s));
 }
 
+static void test_lnklst_sym_apf(void) {
+    /* LLT: 1 entry "SYS1.LINKLIB" */
+    unsigned char llt[8 + 45];
+    zlnklst ll;
+
+    (void)memset(llt, ' ', sizeof llt);
+    (void)memcpy(llt, "LLT ", 4);
+    llt[4] = 0;
+    llt[5] = 0;
+    llt[6] = 0;
+    llt[7] = 1;
+    llt[8] = 12;
+    (void)memcpy(llt + 9, "SYS1.LINKLIB", 12);
+    assert(zlnklst_parse(llt, sizeof llt, &ll));
+    assert(ll.ndsn == 1 && strcmp(ll.dsn[0], "SYS1.LINKLIB") == 0);
+
+    /* SYMBT (offset mode): 1 entry "&SYSNAME." -> "CBT" */
+    unsigned char sym[64];
+    zsym_list sl;
+
+    (void)memset(sym, 0, sizeof sym);
+    sym[0] = 0x02; /* SYMBTPTRSAREOFFSETS */
+    sym[3] = 1;    /* 1 symbol */
+    /* SYMBTE at +4: name at area+16 (len 9), val at area+28 (len 3) */
+    sym[4 + 3] = 16;
+    sym[4 + 7] = 9;
+    sym[4 + 11] = 28;
+    sym[4 + 15] = 3;
+    (void)memcpy(sym + 4 + 16, "&SYSNAME.", 9);
+    (void)memcpy(sym + 4 + 28, "CBT", 3);
+    assert(zsym_parse(sym, sizeof sym, &sl));
+    assert(sl.nsym == 1);
+    assert(strcmp(sl.sym[0].name, "&SYSNAME.") == 0);
+    assert(strcmp(sl.sym[0].value, "CBT") == 0);
+
+    /* APF answer area: 2 entries (SMS + volume) */
+    unsigned char apf[16 + 56 * 2];
+    zapf_list al;
+
+    (void)memset(apf, 0, sizeof apf);
+    apf[3] = 2;  /* APFHNUMREC = 2 */
+    apf[15] = 16;/* APFHOFF = 16 */
+    /* Entry 0: SMS-managed SYS1.LINKLIB */
+    apf[16 + 1] = 56;
+    apf[16 + 2] = 12;
+    apf[16 + 3] = 0x80;
+    (void)memcpy(apf + 16 + 10, "SYS1.LINKLIB", 12);
+    /* Entry 1: volume Z31RES SYS1.MIGLIB */
+    apf[72 + 1] = 56;
+    apf[72 + 2] = 11;
+    (void)memcpy(apf + 72 + 4, "Z31RES", 6);
+    (void)memcpy(apf + 72 + 10, "SYS1.MIGLIB", 11);
+    assert(zapf_parse(apf, sizeof apf, &al));
+    assert(al.nentry == 2);
+    assert(al.entry[0].sms && strcmp(al.entry[0].vol, "*SMS*") == 0);
+    assert(strcmp(al.entry[0].dsn, "SYS1.LINKLIB") == 0);
+    assert(!al.entry[1].sms && strcmp(al.entry[1].vol, "Z31RES") == 0);
+    assert(strcmp(al.entry[1].dsn, "SYS1.MIGLIB") == 0);
+}
+
 int main(void) {
     zipl z;
 
@@ -67,6 +127,7 @@ int main(void) {
     assert(!zipl_decode(0x0126264Fu, 8640000u, &z));
 
     test_subsys();
+    test_lnklst_sym_apf();
 
     (void)printf("test_sys: ok\n");
     return 0;

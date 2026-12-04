@@ -399,18 +399,24 @@ enum {
     SEC_LOG,
     SEC_SPOOL,
     SEC_SUBSYS,
+    SEC_APF,
+    SEC_LNKLST,
+    SEC_SYM,
     SEC_STORAGE, /* the group row: the four areas as one openable folder */
     SEC_COUNT
 };
 static const char *const sec_names[SEC_COUNT] = {
-    "CSA",    "SQA",       "LSQA",         "PVT",     "SYSTEM",
-    "ADDR SPACES", "PAGING", "PROCESSES",  "FILE SYSTEMS", "CONSOLE",
-    "JOBS",   "SUBSYSTEMS", "STORAGE",
+    "CSA",        "SQA",        "LSQA",       "PVT",       "SYSTEM",
+    "ADDR SPACES","PAGING",     "PROCESSES",  "FILE SYSTEMS", "CONSOLE",
+    "JOBS",       "SUBSYSTEMS", "APF LIST",   "LINKLIST",  "SYMBOLS",
+    "STORAGE",
 };
 /* The collector and the storage code predate the browser and switch on
  * tab and sub; the browser keeps those two derived from the section. */
-static const int sec_tab[SEC_COUNT] = {0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0};
-static const int sec_sub[SEC_COUNT] = {0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+static const int sec_tab[SEC_COUNT] = {0, 0, 0, 0, 1, 2, 3, 4,
+                                       5, 6, 7, 8, 9, 10, 11, 0};
+static const int sec_sub[SEC_COUNT] = {0, 1, 2, 3, 0, 0, 0, 0,
+                                       0, 0, 0, 0, 0, 0, 0, 0};
 
 typedef struct app {
     vsm_info info[4];
@@ -515,6 +521,23 @@ typedef struct app {
     int ss_order[ZSUBSYS_MAX];
     int ss_rows;
     tui_table ss_tbl;
+    /* APF list (CSVAPF REQUEST=LIST), LNKLST (LLT), and System Symbols. */
+    zapf_list apf;
+    bool have_apf;
+    char apf_err[96];
+    int apf_order[ZAPF_MAX];
+    int apf_rows;
+    tui_table apf_tbl;
+    zlnklst lnklst;
+    bool have_lnklst;
+    int lnk_order[ZLNKLST_MAX];
+    int lnk_rows;
+    tui_table lnk_tbl;
+    zsym_list syms;
+    bool have_syms;
+    int sym_order[ZSYM_MAX];
+    int sym_rows;
+    tui_table sym_tbl;
 } app;
 
 enum {
@@ -569,6 +592,12 @@ static void spool_open_file(app *a);
 static void filter_spool(app *a);
 static void filter_subsys(app *a);
 static void subsys_refresh(app *a);
+static void filter_apf(app *a);
+static void apf_refresh(app *a);
+static void filter_lnklst(app *a);
+static void lnklst_refresh(app *a);
+static void filter_syms(app *a);
+static void syms_refresh(app *a);
 
 /* The console is named after the caller, so two people (or two sessions)
  * do not collide on one name and the RACF profile can be that user's
@@ -672,6 +701,12 @@ static tui_viewport *vp_of(app *a) {
     }
     if (a->sec == SEC_SUBSYS)
         return &a->ss_tbl.vp;
+    if (a->sec == SEC_APF)
+        return &a->apf_tbl.vp;
+    if (a->sec == SEC_LNKLST)
+        return &a->lnk_tbl.vp;
+    if (a->sec == SEC_SYM)
+        return &a->sym_tbl.vp;
     return &a->kv_vp;
 }
 
@@ -699,6 +734,12 @@ static int vrows(const app *a) {
     }
     if (a->sec == SEC_SUBSYS)
         return a->ss_rows;
+    if (a->sec == SEC_APF)
+        return a->apf_rows;
+    if (a->sec == SEC_LNKLST)
+        return a->lnk_rows;
+    if (a->sec == SEC_SYM)
+        return a->sym_rows;
     if (a->sec == SEC_STORAGE)
         return 4;
     return build_rows(a, tmp, 16);
@@ -1027,7 +1068,8 @@ enum {
     MB_STORAGE = (1u << SEC_CSA) | (1u << SEC_SQA) | (1u << SEC_LSQA) |
         (1u << SEC_PVT),
     MB_SORTABLE = MB_STORAGE | (1u << SEC_JOBS),
-    MB_FILTERABLE = MB_SORTABLE | (1u << SEC_SPOOL) | (1u << SEC_SUBSYS),
+    MB_FILTERABLE = MB_SORTABLE | (1u << SEC_SPOOL) | (1u << SEC_SUBSYS) |
+                    (1u << SEC_APF) | (1u << SEC_LNKLST) | (1u << SEC_SYM),
     MB_FOLD = 1u << SEC_PVT,
     MB_PS = 1u << SEC_PS,
     MB_LOG = 1u << SEC_LOG,
@@ -1541,6 +1583,15 @@ static void set_sec(app *a, int sec) {
     } else if (sec == SEC_SUBSYS) {
         if (!a->have_subsys)
             subsys_refresh(a);
+    } else if (sec == SEC_APF) {
+        if (!a->have_apf)
+            apf_refresh(a);
+    } else if (sec == SEC_LNKLST) {
+        if (!a->have_lnklst)
+            lnklst_refresh(a);
+    } else if (sec == SEC_SYM) {
+        if (!a->have_syms)
+            syms_refresh(a);
     }
 }
 
@@ -1552,6 +1603,9 @@ static void filter_changed(app *a) {
     build_pvt(a);
     filter_spool(a);
     filter_subsys(a);
+    filter_apf(a);
+    filter_lnklst(a);
+    filter_syms(a);
     a->storage.vp.sel = 0;
     a->storage.vp.top = 0;
     a->pvt_vp.sel = 0;
@@ -1562,6 +1616,12 @@ static void filter_changed(app *a) {
     a->sj_tbl.vp.top = 0;
     a->ss_tbl.vp.sel = 0;
     a->ss_tbl.vp.top = 0;
+    a->apf_tbl.vp.sel = 0;
+    a->apf_tbl.vp.top = 0;
+    a->lnk_tbl.vp.sel = 0;
+    a->lnk_tbl.vp.top = 0;
+    a->sym_tbl.vp.sel = 0;
+    a->sym_tbl.vp.top = 0;
 }
 
 /* ---- the command line ---- */
@@ -1610,6 +1670,10 @@ static const command commands[] = {
     {"fs", nullptr, "", "file systems", SEC_FS},
     {"log", "console", "", "the MCS console", SEC_LOG},
     {"subsys", "ssi", "", "MVS subsystems (SSCVT/SSCT)", SEC_SUBSYS},
+    {"apf", nullptr, "", "APF-authorized libraries (CSVAPF)", SEC_APF},
+    {"lnk", "lnklst", "", "active LNKLST concatenation (LLT)", SEC_LNKLST},
+    {"linklist", nullptr, "", "active LNKLST concatenation (LLT)", SEC_LNKLST},
+    {"sym", "symbols", "", "static system symbols (SYMBT)", SEC_SYM},
     {"sort", nullptr, "<column>", "sort this table", ACT_SORT},
     {"filter", nullptr, "<text>", "filter, empty clears", ACT_FILTER},
     {"interval", nullptr, "<seconds>", "refresh 1..60 s", ACT_INTERVAL},
@@ -1945,6 +2009,109 @@ static void filter_subsys(app *a) {
 static void subsys_refresh(app *a) {
     a->have_subsys = zsubsys_read(&a->subsys);
     filter_subsys(a);
+}
+
+static void filter_apf(app *a) {
+    int n = 0;
+
+    if (!a->have_apf) {
+        a->apf_rows = 0;
+        return;
+    }
+    for (int i = 0; i < a->apf.nentry; i++) {
+        char key[64];
+
+        (void)snprintf(key, sizeof key, "%s %s", a->apf.entry[i].dsn,
+                       a->apf.entry[i].vol);
+        if (match(key, a->filter))
+            a->apf_order[n++] = i;
+    }
+    a->apf_rows = n;
+    if (a->apf_tbl.vp.sel >= n)
+        a->apf_tbl.vp.sel = n > 0 ? n - 1 : 0;
+}
+
+static void apf_refresh(app *a) {
+#ifdef __MVS__
+    struct zarena *z = arena_get();
+
+    a->apf = (zapf_list){};
+    a->apf_err[0] = '\0';
+    if (z == nullptr) {
+        (void)snprintf(a->apf_err, sizeof a->apf_err,
+                       "no 31-bit storage for CSVAPF");
+        a->have_apf = false;
+        filter_apf(a);
+        return;
+    }
+    (void)memset(z->jesw.buf, 0, 256);
+    z->jesw.req = (zssi_req){};
+    z->jesw.req.op = ZSSI_APF;
+    z->jesw.req.ptr = zssi_addr(z->work);
+    z->jesw.req.act = 65536;
+    z->jesw.req.rbptr = zssi_addr(z->jesw.buf);
+    (void)zssi(&z->jesw.req);
+    if (z->jesw.req.rc == 0 ||
+        (z->jesw.req.rc == 4 &&
+         ((unsigned)z->jesw.req.rsn & 0xFFFFu) == 0x0403u)) {
+        a->have_apf = zapf_parse(z->work, 65536, &a->apf);
+    } else {
+        a->have_apf = false;
+        (void)snprintf(a->apf_err, sizeof a->apf_err,
+                       "CSVAPF LIST failed: rc %d rsn %08X", z->jesw.req.rc,
+                       (unsigned)z->jesw.req.rsn);
+    }
+#else
+    a->apf = (zapf_list){};
+    a->have_apf = false;
+    (void)snprintf(a->apf_err, sizeof a->apf_err, "apf: z/OS only");
+#endif
+    filter_apf(a);
+}
+
+static void filter_lnklst(app *a) {
+    int n = 0;
+
+    if (!a->have_lnklst) {
+        a->lnk_rows = 0;
+        return;
+    }
+    for (int i = 0; i < a->lnklst.ndsn; i++)
+        if (match(a->lnklst.dsn[i], a->filter))
+            a->lnk_order[n++] = i;
+    a->lnk_rows = n;
+    if (a->lnk_tbl.vp.sel >= n)
+        a->lnk_tbl.vp.sel = n > 0 ? n - 1 : 0;
+}
+
+static void lnklst_refresh(app *a) {
+    a->have_lnklst = zlnklst_read(&a->lnklst);
+    filter_lnklst(a);
+}
+
+static void filter_syms(app *a) {
+    int n = 0;
+
+    if (!a->have_syms) {
+        a->sym_rows = 0;
+        return;
+    }
+    for (int i = 0; i < a->syms.nsym; i++) {
+        char key[80];
+
+        (void)snprintf(key, sizeof key, "%s %s", a->syms.sym[i].name,
+                       a->syms.sym[i].value);
+        if (match(key, a->filter))
+            a->sym_order[n++] = i;
+    }
+    a->sym_rows = n;
+    if (a->sym_tbl.vp.sel >= n)
+        a->sym_tbl.vp.sel = n > 0 ? n - 1 : 0;
+}
+
+static void syms_refresh(app *a) {
+    a->have_syms = zsym_read(&a->syms);
+    filter_syms(a);
 }
 
 static const jes_job *spool_selected_job(const app *a) {
@@ -3055,6 +3222,168 @@ static void subsys_detail(tui *t, const app *a, tui_rect r) {
     draw_fields(t, r, f, 7);
 }
 
+static const tui_col apf_cols[] = {
+    {"#", 4, true},
+    {"VOLUME", 8, false},
+    {"DATASET", 46, false},
+};
+
+static void apf_cell(void *ctx, int row, int col, char *buf, size_t len) {
+    const app *a = ctx;
+    int idx;
+
+    if (row >= a->apf_rows) {
+        buf[0] = '\0';
+        return;
+    }
+    idx = a->apf_order[row];
+    switch (col) {
+    case 0:
+        (void)snprintf(buf, len, "%d", idx + 1);
+        break;
+    case 1:
+        (void)snprintf(buf, len, "%s", a->apf.entry[idx].vol);
+        break;
+    default:
+        (void)snprintf(buf, len, "%s", a->apf.entry[idx].dsn);
+        break;
+    }
+}
+
+static tui_style apf_rowstyle(void *ctx, int row) {
+    const app *a = ctx;
+
+    if (row < 0 || row >= a->apf_rows)
+        return TUI_PLAIN;
+    return a->apf.entry[a->apf_order[row]].sms ? TUI_ACCENT : TUI_PLAIN;
+}
+
+static void draw_apf(tui *t, app *a, tui_rect r) {
+    if (!a->have_apf) {
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "%s",
+                   a->apf_err[0] != '\0' ? a->apf_err : "apf: unavailable");
+        return;
+    }
+    a->apf_tbl.cols = apf_cols;
+    a->apf_tbl.ncols = (int)(sizeof apf_cols / sizeof apf_cols[0]);
+    tui_table_draw(t, r, &a->apf_tbl, a->apf_rows, apf_cell, apf_rowstyle, a);
+}
+
+static void apf_detail(tui *t, const app *a, tui_rect r) {
+    const zapf_entry *e;
+    char seq[16];
+    field f[4];
+
+    if (!a->have_apf || a->apf_rows == 0 || a->apf_tbl.vp.sel < 0 ||
+        a->apf_tbl.vp.sel >= a->apf_rows) {
+        tui_printf(t, r.x, r.y, r.w, a->have_apf ? TUI_META : TUI_BAD, "%s",
+                   a->have_apf ? "no APF entries" : a->apf_err);
+        return;
+    }
+    e = &a->apf.entry[a->apf_order[a->apf_tbl.vp.sel]];
+    (void)snprintf(seq, sizeof seq, "%d of %d",
+                   a->apf_order[a->apf_tbl.vp.sel] + 1, a->apf.nentry);
+    f[0] = (field){"dataset", e->dsn, TUI_ACCENT};
+    f[1] = (field){"volume", e->vol, e->sms ? TUI_GOOD : TUI_PLAIN};
+    f[2] = (field){"sms", e->sms ? "yes" : "no", TUI_PLAIN};
+    f[3] = (field){"entry", seq, TUI_META};
+    draw_fields(t, r, f, 4);
+}
+
+static const tui_col lnk_cols[] = {
+    {"#", 4, true},
+    {"DATASET", 48, false},
+};
+
+static void lnk_cell(void *ctx, int row, int col, char *buf, size_t len) {
+    const app *a = ctx;
+    int idx;
+
+    if (row >= a->lnk_rows) {
+        buf[0] = '\0';
+        return;
+    }
+    idx = a->lnk_order[row];
+    if (col == 0)
+        (void)snprintf(buf, len, "%d", idx + 1);
+    else
+        (void)snprintf(buf, len, "%s", a->lnklst.dsn[idx]);
+}
+
+static void draw_lnklst(tui *t, app *a, tui_rect r) {
+    if (!a->have_lnklst) {
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "linklist: z/OS only");
+        return;
+    }
+    a->lnk_tbl.cols = lnk_cols;
+    a->lnk_tbl.ncols = (int)(sizeof lnk_cols / sizeof lnk_cols[0]);
+    tui_table_draw(t, r, &a->lnk_tbl, a->lnk_rows, lnk_cell, nullptr, a);
+}
+
+static void lnklst_detail(tui *t, const app *a, tui_rect r) {
+    char seq[16];
+    field f[2];
+
+    if (!a->have_lnklst || a->lnk_rows == 0 || a->lnk_tbl.vp.sel < 0 ||
+        a->lnk_tbl.vp.sel >= a->lnk_rows) {
+        tui_printf(t, r.x, r.y, r.w, a->have_lnklst ? TUI_META : TUI_BAD, "%s",
+                   a->have_lnklst ? "no LNKLST datasets" : "z/OS only");
+        return;
+    }
+    (void)snprintf(seq, sizeof seq, "%d of %d",
+                   a->lnk_order[a->lnk_tbl.vp.sel] + 1, a->lnklst.ndsn);
+    f[0] = (field){"dataset", a->lnklst.dsn[a->lnk_order[a->lnk_tbl.vp.sel]],
+                   TUI_ACCENT};
+    f[1] = (field){"order", seq, TUI_META};
+    draw_fields(t, r, f, 2);
+}
+
+static const tui_col sym_cols[] = {
+    {"SYMBOL", 20, false},
+    {"VALUE", 44, false},
+};
+
+static void sym_cell(void *ctx, int row, int col, char *buf, size_t len) {
+    const app *a = ctx;
+    const zsym *s;
+
+    if (row >= a->sym_rows) {
+        buf[0] = '\0';
+        return;
+    }
+    s = &a->syms.sym[a->sym_order[row]];
+    if (col == 0)
+        (void)snprintf(buf, len, "%s", s->name);
+    else
+        (void)snprintf(buf, len, "%s", s->value);
+}
+
+static void draw_syms(tui *t, app *a, tui_rect r) {
+    if (!a->have_syms) {
+        tui_printf(t, r.x, r.y, r.w, TUI_BAD, "symbols: z/OS only");
+        return;
+    }
+    a->sym_tbl.cols = sym_cols;
+    a->sym_tbl.ncols = (int)(sizeof sym_cols / sizeof sym_cols[0]);
+    tui_table_draw(t, r, &a->sym_tbl, a->sym_rows, sym_cell, nullptr, a);
+}
+
+static void sym_detail(tui *t, const app *a, tui_rect r) {
+    const zsym *s;
+    field f[2];
+
+    if (!a->have_syms || a->sym_rows == 0 || a->sym_tbl.vp.sel < 0 ||
+        a->sym_tbl.vp.sel >= a->sym_rows) {
+        tui_printf(t, r.x, r.y, r.w, a->have_syms ? TUI_META : TUI_BAD, "%s",
+                   a->have_syms ? "no symbols" : "z/OS only");
+        return;
+    }
+    s = &a->syms.sym[a->sym_order[a->sym_tbl.vp.sel]];
+    f[0] = (field){"symbol", s->name, TUI_ACCENT};
+    f[1] = (field){"value", s->value, TUI_GOOD};
+    draw_fields(t, r, f, 2);
+}
+
 static void detail_pane(tui *t, const app *a, tui_rect r) {
     if (a->sec == SEC_STORAGE)
         overview_detail(t, a, r);
@@ -3072,6 +3401,12 @@ static void detail_pane(tui *t, const app *a, tui_rect r) {
         spool_detail(t, a, r);
     else if (a->sec == SEC_SUBSYS)
         subsys_detail(t, a, r);
+    else if (a->sec == SEC_APF)
+        apf_detail(t, a, r);
+    else if (a->sec == SEC_LNKLST)
+        lnklst_detail(t, a, r);
+    else if (a->sec == SEC_SYM)
+        sym_detail(t, a, r);
     else
         log_detail(t, a, r);
 }
@@ -3111,6 +3446,9 @@ static const char *panel_action_bar(const app *a) {
     case SEC_LOG:
         return "Keys: [/]Issue MVS cmd  [j/k/G]Scroll  [r]Poll  [?]Help";
     case SEC_SUBSYS:
+    case SEC_APF:
+    case SEC_LNKLST:
+    case SEC_SYM:
         return "Keys: [/]Filter  [r]Refresh  [?]Help";
     case SEC_PVT:
         return "Keys: [s/S]Sort  [/]Filter  [t]Fold TCBs  [Enter]Detail  [?]Help";
@@ -3147,6 +3485,12 @@ static void draw_middle(tui *t, app *a, tui_rect r) {
         draw_spool(t, a, r);
     else if (a->sec == SEC_SUBSYS)
         draw_subsys(t, a, r);
+    else if (a->sec == SEC_APF)
+        draw_apf(t, a, r);
+    else if (a->sec == SEC_LNKLST)
+        draw_lnklst(t, a, r);
+    else if (a->sec == SEC_SYM)
+        draw_syms(t, a, r);
     else
         draw_rows(t, a, r);
 }
@@ -3168,12 +3512,14 @@ typedef struct secrow {
  * moves. */
 static int sec_rows(const app *a, secrow *rows, int max) {
     static const char *const flat[] = {
-        "system",    "addr spaces", "jobs",       "paging",
-        "processes", "file systems", "console",   "subsystems",
+        "system",    "addr spaces", "jobs",       "console",
+        "subsystems","apf list",    "linklist",   "symbols",
+        "processes", "file systems","paging",
     };
     static const int flat_sec[] = {
-        SEC_SYSTEM, SEC_JOBS, SEC_SPOOL, SEC_PAGING,
-        SEC_PS,     SEC_FS,   SEC_LOG,   SEC_SUBSYS,
+        SEC_SYSTEM, SEC_JOBS,   SEC_SPOOL,  SEC_LOG,
+        SEC_SUBSYS, SEC_APF,    SEC_LNKLST, SEC_SYM,
+        SEC_PS,     SEC_FS,     SEC_PAGING,
     };
     int n = 0, top = 0;
 
@@ -3228,8 +3574,10 @@ static void draw_sections(tui *t, app *a, tui_rect r) {
 
         if (rows[i].sub != 0)
             (void)snprintf(code, sizeof code, "%d%c", rows[i].num, rows[i].sub);
-        else
+        else if (rows[i].num <= 9)
             (void)snprintf(code, sizeof code, "%d", rows[i].num);
+        else
+            (void)snprintf(code, sizeof code, "-");
         if (cur)
             tui_fill(t, r.x, y, r.w, 1, ' ', on ? TUI_TAB_ON : TUI_BAR);
         tui_printf(t, r.x + rows[i].depth * 2, y, 3, st_code, "%s", code);
@@ -3334,6 +3682,9 @@ static void view(void *model, tui *t) {
     tui_viewport_clamp(&a->sdd_tbl.vp, a->jdds.ndd, mh);
     tui_viewport_clamp(&a->sp_vp, a->jspool.nline, mh);
     tui_viewport_clamp(&a->ss_tbl.vp, a->ss_rows, mh);
+    tui_viewport_clamp(&a->apf_tbl.vp, a->apf_rows, mh);
+    tui_viewport_clamp(&a->lnk_tbl.vp, a->lnk_rows, mh);
+    tui_viewport_clamp(&a->sym_tbl.vp, a->sym_rows, mh);
     tui_viewport_clamp(&a->kv_vp, vrows(a), mh);
 
     box(t, p.left, "SECTIONS", a->pane == 0);
@@ -3506,7 +3857,8 @@ static bool mouse_event(tui_app *ui, const tui_msg *m) {
     /* Account for the 1-row inline action bar plus the table header row. */
     row = panel_action_bar(a) != nullptr ? 1 : 0;
     if (a->sec <= SEC_PVT || a->sec == SEC_JOBS || a->sec == SEC_PS ||
-        a->sec == SEC_FS || a->sec == SEC_SUBSYS ||
+        a->sec == SEC_FS || a->sec == SEC_SUBSYS || a->sec == SEC_APF ||
+        a->sec == SEC_LNKLST || a->sec == SEC_SYM ||
         (a->sec == SEC_SPOOL && a->spool_lvl < 2))
         row++;
     if (a->sec == SEC_SPOOL && a->spool_lvl > 0)
@@ -3792,6 +4144,12 @@ static bool update(tui_app *ui, const tui_msg *m) {
             spool_refresh_jobs(a);
         if (a->sec == SEC_SUBSYS)
             subsys_refresh(a);
+        if (a->sec == SEC_APF)
+            apf_refresh(a);
+        if (a->sec == SEC_LNKLST)
+            lnklst_refresh(a);
+        if (a->sec == SEC_SYM)
+            syms_refresh(a);
         return true;
     }
     if (m->key == '+' || m->key == '=') {

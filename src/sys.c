@@ -184,6 +184,10 @@ bool zpage_read(zpage *p) {
 #endif
 }
 
+static uint16_t be16_at(const unsigned char *p) {
+    return (uint16_t)(((unsigned)p[0] << 8) | p[1]);
+}
+
 static uint32_t be32_at(const unsigned char *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
@@ -250,4 +254,205 @@ bool zsubsys_read(zsubsys_list *out) {
         *out = (zsubsys_list){};
     return false;
 #endif
+}
+
+static void trim_copy(char *dst, size_t dstlen, const unsigned char *src,
+                      size_t srclen) {
+    size_t n = srclen;
+
+    if (dstlen == 0)
+        return;
+    if (n >= dstlen)
+        n = dstlen - 1;
+    if (n > 0)
+        (void)memcpy(dst, src, n);
+    dst[n] = '\0';
+    while (n > 0 && dst[n - 1] == ' ')
+        dst[--n] = '\0';
+}
+
+/* Parse LLT (iead300_v3r2 Table 577): 'LLT ' + 4B count + 45B entries. */
+bool zlnklst_parse(const unsigned char *llt, size_t len, zlnklst *out) {
+    uint32_t count;
+
+    if (llt == nullptr || out == nullptr || len < 8)
+        return false;
+    if (memcmp(llt, "LLT ", 4) != 0)
+        return false;
+    *out = (zlnklst){};
+    count = be32_at(llt + 4);
+    for (uint32_t i = 0; i < count; i++) {
+        size_t off = 8 + (size_t)i * 45;
+        unsigned char dlen;
+
+        if (off + 45 > len)
+            break;
+        dlen = llt[off];
+        if (dlen == 0 || dlen > 44)
+            dlen = 44;
+        if (out->ndsn < ZLNKLST_MAX) {
+            trim_copy(out->dsn[out->ndsn], sizeof out->dsn[0],
+                      llt + off + 1, dlen);
+            if (out->dsn[out->ndsn][0] != '\0')
+                out->ndsn++;
+        } else {
+            out->truncated = true;
+            break;
+        }
+    }
+    return true;
+}
+
+bool zlnklst_read(zlnklst *out) {
+#ifdef __MVS__
+    uintptr_t cvt, llt;
+    uint32_t count;
+
+    *out = (zlnklst){};
+    cvt = ptr31(rd32(0x10));
+    if (cvt == 0)
+        return false;
+    llt = ptr31(rd32(cvt + 0x4DC)); /* CVTLLTA (iead100) */
+    if (llt == 0 || memcmp((const void *)llt, "LLT ", 4) != 0)
+        return false;
+    count = rd32(llt + 4);
+    if (count > 1024)
+        count = 1024;
+    return zlnklst_parse((const unsigned char *)llt, 8 + (size_t)count * 45,
+                         out);
+#else
+    if (out != nullptr)
+        *out = (zlnklst){};
+    return false;
+#endif
+}
+
+/* Parse SYMBT / SYMBT1 static symbol table (iead100_v3r2 Tables 56-58). */
+bool zsym_parse(const unsigned char *tbl, size_t len, zsym_list *out) {
+    bool is_v1, is_off;
+    size_t hdr_len;
+    uint16_t count;
+    const unsigned char *area;
+
+    if (tbl == nullptr || out == nullptr || len < 4)
+        return false;
+    *out = (zsym_list){};
+    is_off = (tbl[0] & 0x02u) != 0; /* SYMBTPTRSAREOFFSETS */
+    is_v1 = (tbl[1] & 0x01u) != 0;  /* SYMBTSYMBT1 */
+    hdr_len = is_v1 ? 16 : 4;
+    if (len < hdr_len)
+        return false;
+    count = is_v1 ? be16_at(tbl + 14) : be16_at(tbl + 2);
+    area = tbl + hdr_len;
+    for (uint16_t i = 0; i < count; i++) {
+        size_t eoff = hdr_len + (size_t)i * 16;
+        uint32_t sptr, slen, vptr, vlen;
+        const unsigned char *sp, *vp;
+
+        if (eoff + 16 > len)
+            break;
+        sptr = be32_at(tbl + eoff + 0);
+        slen = be32_at(tbl + eoff + 4);
+        vptr = be32_at(tbl + eoff + 8);
+        vlen = be32_at(tbl + eoff + 12);
+        if (is_off) {
+            if (hdr_len + sptr + slen > len || hdr_len + vptr + vlen > len)
+                continue;
+            sp = area + sptr;
+            vp = area + vptr;
+        } else {
+#ifdef __MVS__
+            uintptr_t sa = ptr31(sptr);
+            uintptr_t va = ptr31(vptr);
+
+            if (sa == 0 || va == 0)
+                continue;
+            sp = (const unsigned char *)sa;
+            vp = (const unsigned char *)va;
+#else
+            continue;
+#endif
+        }
+        if (out->nsym < ZSYM_MAX) {
+            trim_copy(out->sym[out->nsym].name,
+                      sizeof out->sym[0].name, sp, slen);
+            trim_copy(out->sym[out->nsym].value,
+                      sizeof out->sym[0].value, vp, vlen);
+            if (out->sym[out->nsym].name[0] != '\0')
+                out->nsym++;
+        } else {
+            out->truncated = true;
+            break;
+        }
+    }
+    return true;
+}
+
+bool zsym_read(zsym_list *out) {
+#ifdef __MVS__
+    uintptr_t cvt, ecvt, symt;
+    uint32_t tlen;
+
+    *out = (zsym_list){};
+    cvt = ptr31(rd32(0x10));
+    if (cvt == 0)
+        return false;
+    ecvt = ptr31(rd32(cvt + 0x8C)); /* CVTECVT (iead100) */
+    if (ecvt == 0)
+        return false;
+    symt = ptr31(rd32(ecvt + 0x128)); /* ECVTSYMT (iead100) */
+    if (symt == 0)
+        return false;
+    /* Fullword immediately preceding ECVTSYMT is the contiguous area length
+     * (iead100_v3r2 Table 56 note, p. 121). */
+    tlen = rd32(symt - 4);
+    if (tlen < 4 || tlen > 1024 * 1024)
+        tlen = 65536;
+    return zsym_parse((const unsigned char *)symt, tlen, out);
+#else
+    if (out != nullptr)
+        *out = (zsym_list){};
+    return false;
+#endif
+}
+
+/* Parse CSVAPF REQUEST=LIST answer area (iead100_v3r2 Tables 572-573). */
+bool zapf_parse(const unsigned char *ans, size_t len, zapf_list *out) {
+    uint32_t nrec, off;
+
+    if (ans == nullptr || out == nullptr || len < 16)
+        return false;
+    *out = (zapf_list){};
+    nrec = be32_at(ans + 0); /* APFHNUMREC */
+    off = be32_at(ans + 12); /* APFHOFF */
+    for (uint32_t i = 0; i < nrec; i++) {
+        uint16_t elen;
+        unsigned char dlen;
+        zapf_entry *e;
+
+        if ((size_t)off + 54 > len)
+            break;
+        elen = be16_at(ans + off);
+        if (elen < 54 || (size_t)off + elen > len)
+            break;
+        if (out->nentry < ZAPF_MAX) {
+            e = &out->entry[out->nentry];
+            dlen = ans[off + 2];
+            if (dlen == 0 || dlen > 44)
+                dlen = 44;
+            e->sms = (bool)((ans[off + 3] & 0x80u) != 0);
+            if (e->sms)
+                (void)memcpy(e->vol, "*SMS*", 6);
+            else
+                trim_copy(e->vol, sizeof e->vol, ans + off + 4, 6);
+            trim_copy(e->dsn, sizeof e->dsn, ans + off + 10, dlen);
+            if (e->dsn[0] != '\0')
+                out->nentry++;
+        } else {
+            out->truncated = true;
+            break;
+        }
+        off += elen;
+    }
+    return true;
 }
