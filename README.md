@@ -1,5 +1,13 @@
 # ztop
 
+![ztop in the JOBS section: sections menu, JES2 job table with its
+action bar, and the detail pane](docs/ztop-jobs.png)
+
+`ztop 0.4` on OS/390 29.00 in the JOBS section: the left menu lists the
+sections, the middle pane is the JES2 job table with the keys that act on
+the selected row above it, and the right pane describes the job under the
+cursor -- here a held TSO job, with its class, priority and spool use.
+
 What z/OS has where from a z/OS UNIX shell over SSH: storage by subpool,
 the system's identity, and one line per address space.
 
@@ -101,24 +109,30 @@ the detail pane gives way to a popup on `Enter`.
 | SYSTEM | system and host, IPL date and time, real storage, address spaces |
 | ADDR SPACES | active MVS address spaces from ASVT/ASCB (`3` / `:as` / `:da`) |
 | JOBS | JES2 jobs (`SSI 80`), job spool DDs (`STATDLST`), spool browser (`SDSB`), and hold/release/cancel/purge (`SSI 85`) (`4` / `:jobs` / `:st`) |
-| PAGING | auxiliary storage flags and the page data sets from ASMVT |
-| PROCESSES | PID, PPID, UID, state and CPU time per process, from `w_getpsent` |
-| FILE SYSTEMS | mount point, type, size, free space and read-only, from `w_getmntent` and `statvfs` |
-| CONSOLE | live operator console (`MCSOPER`/`MCSOPMSG`) and MVS commands (`MGCRE`), needs APF |
-| SUBSYSTEMS | MVS subsystems from the CVT/JESCT/SSCT chain (`9` / `:subsys` / `:ssi`) |
+| PAGING | auxiliary storage flags and the page data sets from ASMVT (`:page` / `:paging`) |
+| PROCESSES | PID, PPID, UID, state and CPU time per process, from `w_getpsent` (`:ps`) |
+| FILE SYSTEMS | mount point, type, size, free space and read-only, from `w_getmntent` and `statvfs` (`:fs`) |
+| CONSOLE | live operator console (`MCSOPER`/`MCSOPMSG`) and MVS commands (`MGCRE`), needs APF (`5` / `:log` / `:console`) |
+| SUBSYSTEMS | MVS subsystems from the CVT/JESCT/SSCT chain (`7` / `:subsys` / `:ssi`) |
+| ONLINE USERS | online TSO and USS users: user, type, terminal, host and ASID (`6` / `:users` / `:who` / `:tso`) |
+| APF LIST | APF-authorized libraries from `CSVAPF REQUEST=LIST` (`8` / `:apf`) |
+| LINKLIST | the active LNKLST concatenation from the LLT (`9` / `:lnk` / `:linklist`) |
+| SYMBOLS | static system symbols from the SYMBT (`:sym` / `:symbols`) |
+| TCB TREE | one address space's TCB tree from ASCB/ASXB (`:tcb` / `:tcbs`, or `T` from PVT) |
 
 Every panel shows an inline action bar at the top of its table listing its active keys.
 
 | key | |
 | --- | --- |
-| `1`..`9` | jump to section and focus its table (`1` STORAGE, `2` SYSTEM, `3` ADDR SPACES, `4` JOBS, `5` PAGING, `6` PROCESSES, `7` FILE SYSTEMS, `8` CONSOLE, `9` SUBSYSTEMS) |
+| `1`..`9` | jump to section and focus its table (`1` STORAGE, `2` SYSTEM, `3` ADDR SPACES, `4` JOBS, `5` CONSOLE, `6` ONLINE USERS, `7` SUBSYSTEMS, `8` APF LIST, `9` LINKLIST); SYMBOLS, TCB TREE, PROCESSES, FILE SYSTEMS and PAGING carry no digit, so reach them with `:` or `[`/`]` in the left menu |
 | `a`..`d` | when STORAGE is open and focused: its areas (`1a` CSA, `1b` SQA, `1c` LSQA, `1d` PVT) |
 | `TAB`, `Shift-TAB`, `Left`/`Right` | move between the panes |
 | `[`, `]`, `Up`/`Down` in the left menu, wheel | previous / next row; the menu scrolls to keep it in sight |
 | `Enter` | open/fold STORAGE, drill into JOBS DDs or browse a spool file, or open details |
 | `?` / `s` | in `JOBS`: open selected job's spool DDs (or browse DD); in `ADDR SPACES`: open spool DDs if JES2 job |
 | `h`, `a`, `c`, `p` | in `JOBS`: direct SDSF row actions -- hold, release, cancel, purge (`[y/N]` confirm) |
-| `c` | in `ADDR SPACES`: cancel selected address space via console (`[y/N]` confirm) |
+| `c` | in `ADDR SPACES`: cancel selected address space via console (`[y/N]` confirm); in `ONLINE USERS`: cancel the session |
+| `i` | issue the matching MVS display for the row and show the reply (`D A`, `D TS`, `D OMVS,U=`, `D SSI`, `D PROG,APF`, `D PROG,LNKLST`, `D SYMBOLS`, `D OMVS,F`) |
 | `K`, `X` | in `PROCESSES`: send `SIGTERM` or `SIGKILL` to selected PID (`[y/N]` confirm) |
 | `x` | optional line-command prompt bar on actionable panels |
 | `P` | pause/resume refresh |
@@ -128,8 +142,11 @@ Every panel shows an inline action bar at the top of its table listing its activ
 | wheel, click a row | scroll, select a row |
 | `s`, `S` | in STORAGE / ADDR SPACES: next sort column, reverse it |
 | `t` | in PVT: fold subpools by owning TCB |
+| `o`, `O` | in `JOBS`: next sort column, reverse it |
+| `T` | in `PVT`: jump to the TCB tree; in `PROCESSES`: tree view |
+| `e`, `E`, `Space` | in `TCB TREE` and `PROCESSES`: toggle and expand |
 | `/` | filter the table (`Enter` keeps it, `ESC` clears it), or issue an MVS command in `CONSOLE` |
-| `:` | focus the command line: `csa` `sqa` `lsqa` `pvt` `sys` `as` (`da`) `jobs` (`st`/`spool`) `page` `ps` `fs` `log` `subsys` (`ssi`) `sort <col>` `filter <text>` `interval <s>` `refresh` `fold` `pause` `cmd <mvs>` (`/<mvs>`) `kill [sig]` `hold` `release` `cancel` `purge` `help` `quit` |
+| `:` | focus the command line: `csa` `sqa` `lsqa` `pvt` `sys` `as` (`da`) `jobs` (`st`/`spool`) `page` `ps` `fs` `log` `subsys` (`ssi`) `apf` `lnk` (`linklist`) `sym` (`symbols`) `users` (`who`/`tso`) `tcb` (`tcbs`) `sort <col>` `filter <text>` `interval <s>` `refresh` `fold` `pause` `cmd <mvs>` (`/<mvs>`) `kill [sig]` `hold` `release` `cancel` `purge` `help` `quit` |
 | `H` / `?` | help (`H` everywhere; `?` on views other than `JOBS`/`ADDR SPACES`) |
 | `q` | quit |
 

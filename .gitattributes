@@ -5,3 +5,6 @@
 # the tree stays 7-bit; a box character belongs on the terminal, not in the
 # source.
 * text eol=lf working-tree-encoding=ISO8859-1
+# Bytes, not text: the README screenshot must not be re-encoded or have
+# its line endings rewritten.  The one exception to the rule above.
+docs/*.png binary -working-tree-encoding
