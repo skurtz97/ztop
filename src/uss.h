@@ -11,16 +11,16 @@
 #include <stdint.h>
 
 enum {
-    USS_MAX_FS = 64,     /**< mounted file systems kept */
-    USS_MAX_PS = 128,    /**< processes kept */
-    USS_MAX_USERS = 128, /**< logged-in USS/SSH users kept */
+    USS_MAX_FS = 64,
+    USS_MAX_PS = 128,
+    USS_MAX_USERS = 128,
 };
 
 /** @brief One mounted file system, from w_getmntent() and statvfs(). */
 typedef struct uss_fs {
     char fsname[45]; /**< aggregate data set name */
     char mount[128]; /**< mount point, trimmed */
-    char type[9];    /**< file system type name */
+    char type[9];
     bool rdonly;     /**< statvfs says ST_RDONLY */
     bool ok;         /**< statvfs succeeded */
     uint64_t kb_total;

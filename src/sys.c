@@ -17,7 +17,6 @@
 #ifdef __MVS__
 #include <stdint.h>
 
-/** @brief Read a big-endian halfword from an absolute address. */
 static uint32_t rd32(uintptr_t a) {
     uint32_t v;
 
@@ -25,7 +24,6 @@ static uint32_t rd32(uintptr_t a) {
     return v;
 }
 
-/** @brief Read a big-endian halfword from an absolute address. */
 static uint16_t rd16(uintptr_t a) {
     uint16_t v;
 
@@ -43,7 +41,6 @@ static uintptr_t ptr31(uint32_t v) {
     return (uintptr_t)(v & 0x7FFFFFFFu);
 }
 
-/** @brief Read one byte from an absolute address. */
 static unsigned char rd8(uintptr_t a) {
     return *(const unsigned char *)a;
 }
@@ -66,7 +63,6 @@ static void ebcdic(char *dst, size_t dstlen, const void *src, size_t srclen) {
 }
 #endif
 
-/** @brief One nibble of a packed-decimal field. */
 static unsigned int nib(uint32_t v, unsigned int shift) {
     return (v >> shift) & 0xFu;
 }

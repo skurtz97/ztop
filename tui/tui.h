@@ -156,7 +156,7 @@ enum { TUI_FD_DEFAULT = -1, TUI_FD_NONE = -2 };
 typedef struct tui_opts {
     bool alt_screen;    /**< true = fullscreen alt buffer; false = inline */
     bool mouse;         /**< enable SGR 1000+1006 mouse tracking */
-    bool hide_cursor;   /**< hide cursor while active */
+    bool hide_cursor;
     bool catch_signals; /**< install SIGWINCH/SIGINT/SIGTERM handlers */
     bool clear_on_exit; /**< inline mode: erase rendered region on close */
     int inline_h;       /**< inline mode height in rows (0 = 8 default) */
@@ -234,7 +234,7 @@ typedef struct tui_msg {
     enum tui_msg_type type;
     int key;         /**< TUI_MSG_KEY: a byte or one of TUI_KEY_* */
     int w, h;        /**< TUI_MSG_RESIZE: the new size */
-    tui_mouse mouse; /**< TUI_MSG_MOUSE */
+    tui_mouse mouse;
 } tui_msg;
 
 typedef struct tui_app {
@@ -302,10 +302,10 @@ bool tui_tabs_key(int key, int *active, int n);
 /** @brief One key binding, for the footer and the help overlay. */
 typedef struct tui_binding {
     const char *key;   /**< key cap text, e.g. "TAB", "s S", "/" */
-    const char *label; /**< short description */
+    const char *label;
     const char *group; /**< section title in the help overlay */
     unsigned tabs;     /**< mask of tabs (1u << tab) where it applies */
-    bool in_footer;    /**< show in the bottom status bar */
+    bool in_footer;
 } tui_binding;
 
 /** @brief Draw the footer hints of @p km that apply to @p tab. */
@@ -363,11 +363,11 @@ enum { TUI_TREE_MAX = 256 };
 typedef struct tui_tree_node {
     int parent;        /**< index of parent node in tree, or -1 for root */
     int depth;         /**< nesting level (0 = root) */
-    bool expanded;     /**< children visible when true */
+    bool expanded;
     bool has_children; /**< set by tui_tree_rebuild() */
-    char label[48];    /**< primary node label */
+    char label[48];
     char meta[64];     /**< secondary info shown to the right */
-    tui_style style;   /**< style for the label */
+    tui_style style;
     int user_id;       /**< caller-defined index/tag */
 } tui_tree_node;
 

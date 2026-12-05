@@ -255,7 +255,6 @@ static bool collect_area(vsm_info *v, int area, bool dump) {
     return true;
 }
 
-/** @brief Fraction of the mapped area in use, or -1 when there is no total. */
 /* Only CSA and PVT get an unallocated pass, so only they have a total. */
 static bool has_total(const vsm_info *v) {
     return (v->area == VSM_CSA || v->area == VSM_PVT) && v->unalloc_valid;
@@ -1327,8 +1326,6 @@ static void draw_storage(tui *t, app *a, tui_rect r) {
     }
 }
 
-/** @brief An accent heading with a dim rule filling the row, stopped at the
- * panel border. */
 static bool have_sec(const app *a) {
     switch (a->sec) {
     case SEC_SYSTEM:

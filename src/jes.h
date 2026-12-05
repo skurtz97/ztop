@@ -34,21 +34,21 @@ typedef struct jes_job {
     char name[9];
     char jobid[9];
     char owner[9];
-    char sub_user[9];   /**< STTRSUBU (+248): submitting userid */
-    char prog_name[21]; /**< STTRPNAM (+256): programmer name from JOB card */
+    char sub_user[9];   /**< STTRSUBU (+248) */
+    char prog_name[21]; /**< STTRPNAM (+256) */
     char cls[9];
     char sys[9];
-    char mem[9];        /**< STTRMEM (+108): JES2 member */
+    char mem[9];        /**< STTRMEM (+108) */
     char phase[12];
     char rc[12];
     char type[5];
-    char spool_pct[10]; /**< STTRSPUS (+152): percent spool utilization */
-    char start_ts[20];  /**< execution start (STTRXTS) YYYY-MM-DD HH:MM:SS */
-    char end_ts[20];    /**< execution end (STTRXTE) YYYY-MM-DD HH:MM:SS */
-    char input_ts[20];  /**< reader/input start (STATJ2TR STJ2RTS) */
-    unsigned int prio;  /**< STTRPRIO (+137): job priority */
-    unsigned int qpos;  /**< STTRQPOS (+144): queue position */
-    int spool_tg;       /**< STTRSPAC (+232): track groups (-1 = unknown) */
+    char spool_pct[10]; /**< STTRSPUS (+152) */
+    char start_ts[20];  /**< STTRXTS, YYYY-MM-DD HH:MM:SS */
+    char end_ts[20];    /**< STTRXTE, YYYY-MM-DD HH:MM:SS */
+    char input_ts[20];  /**< STJ2RTS (STATJ2TR) */
+    unsigned int prio;  /**< STTRPRIO (+137) */
+    unsigned int qpos;  /**< STTRQPOS (+144) */
+    int spool_tg;       /**< STTRSPAC (+232); -1 = unknown */
     bool held;
     bool dup_held;
 } jes_job;
