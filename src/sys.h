@@ -35,7 +35,7 @@ typedef struct zjob {
 typedef struct zipl {
     unsigned int year;
     unsigned int month;
-    unsigned int day; /**< day of month */
+    unsigned int day;
     unsigned int hour;
     unsigned int minute;
     unsigned int second;
@@ -57,16 +57,16 @@ typedef struct zsys {
     char cpu_type[5];   /**< 4-digit IBM Z machine type (e.g. 3932) */
     char cpu_serial[7]; /**< 6-digit processor serial from PCCACPID */
     char cpu_id[13];    /**< raw 12-char PCCACPID */
-    char hw_name[9];    /**< ECVTHDNM: CEC / hardware name */
-    char lpar_name[9];  /**< ECVTLPNM: LPAR name */
-    char vm_name[9];    /**< ECVTVMNM: z/VM guest userid if under VM */
-    unsigned int lpar_num;   /**< CSDPLPN: PR/SM LPAR number */
-    unsigned int cpus_online;/**< CSDCPUOL: online CPUs */
+    char hw_name[9];    /**< ECVTHDNM */
+    char lpar_name[9];  /**< ECVTLPNM */
+    char vm_name[9];    /**< ECVTVMNM: z/VM guest userid */
+    unsigned int lpar_num;   /**< CSDPLPN */
+    unsigned int cpus_online;/**< CSDCPUOL */
     char ipl_vol[7];    /**< SYSRES volser from CVTSYSAD UCBVOLI */
     char ipl_dev[5];    /**< SYSRES device number from UCBCHAN */
     char loadparm[9];   /**< ECVTLOAD / IPALPARM */
-    char loadxx[3];     /**< IPALOADS: LOADxx suffix */
-    char nucid[2];      /**< IPANUCID: nucleus ID */
+    char loadxx[3];     /**< IPALOADS */
+    char nucid[2];      /**< IPANUCID */
     char syscat[45];    /**< master catalog from IPASCAT */
     unsigned int slots; /**< ASVT entries, used or free */
     int njobs;
@@ -110,11 +110,11 @@ bool zsys_read(zsys *z);
 
 /** @brief Auxiliary storage state, from the ASMVT. */
 typedef struct zpage {
-    bool common_pds; /**< a common page data set exists */
+    bool common_pds;
     bool common_full;
     bool plpa_pds;
     bool plpa_full;
-    bool local_paging; /**< local page data sets are in use */
+    bool local_paging;
     bool vio_journaling;
     bool quick_start;
     bool warm_start;
@@ -131,7 +131,7 @@ bool zpage_read(zpage *p);
 
 /** @brief One MVS subsystem from the SSCVT (SSCT) chain (iead400 Table 348). */
 typedef struct zsubsys {
-    char name[5];      /**< SSCTSNAM, 4-char subsystem name */
+    char name[5];      /**< SSCTSNAM */
     uint32_t ssct;     /**< 31-bit address of this SSCT */
     uint32_t ssvt;     /**< SSCTSSVT: non-zero when active */
     uint32_t sscx;     /**< SSCTSCTX: non-zero when dynamic */

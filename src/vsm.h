@@ -41,7 +41,7 @@ typedef struct vsm_subpool {
     uint64_t foot;    /**< footprint: sum of allocated block lengths */
     uint64_t largest; /**< largest allocated block */
     uint32_t lo, hi;  /**< address range of the allocated blocks */
-    unsigned blocks;  /**< number of allocated blocks */
+    unsigned blocks;
 } vsm_subpool;
 
 /** @brief A region descriptor (an unallocated range, or a PVT region). */
@@ -58,7 +58,7 @@ typedef struct vsm_info {
     int nsub;
     vsm_subpool sub[VSM_MAX_SUB];
 
-    unsigned blocks; /**< allocated blocks in the area */
+    unsigned blocks;
     uint64_t used;
     uint64_t below; /**< used bytes in blocks starting below the 16M line */
     uint64_t above; /**< used bytes in blocks starting at or above 16M */
