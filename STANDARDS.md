@@ -7,17 +7,37 @@ This document defines the engineering standards, language dialect, type conventi
 ### 1.1 Language Level
 * Standard: Pure C23 (`-std=c23`).
 * Compilers:
-  * Linux (cross-development and sanitizers): Clang with `-std=c23`.
+  * Linux (cross-development and sanitizers): Clang with `-std=c23`. CI pins clang 21, the clang that IBM Open XL C/C++ 2.2 is built on, so Linux CI compiles with the z/OS front end.
   * z/OS (native compilation): IBM Open XL C/C++ 2.2+ (`ibm-clang`) with `-std=c23`.
   * Forbidden: Classic IBM XL C/C++ (`xlc`). The legacy compiler does not support modern C standards and must not be targeted.
-* Standard C23 Features:
-  * Keywords and constants: `nullptr` (never `NULL`), `bool`, `true`, `false`, `static_assert`, `alignas`.
-  * Attributes: `[[noreturn]]`, `[[nodiscard]]`, `[[fallthrough]]`.
+* Standard C23 Features (use consistently across all `src/` and `tools/`):
+  * Keywords and constants: `nullptr` (never `NULL`), `bool`, `true`, `false`, `static_assert` (1-argument or 2-argument), `alignas`, `alignof`. Note: z/OS Language Environment's `/usr/include/stddef.h` precedes Clang's `<stddef.h>` and omits `nullptr_t`; write `typeof(nullptr)` if the null-pointer type is ever needed.
+  * Empty brace initialization (`= {}`): Use `= {}` as the default zero-initializer for locals, structs, arrays, and compound literals (`my_struct s = {};`, `char buf[256] = {};`, `(my_struct){}`) in preference to `{0}` (avoids `-Wmissing-field-initializers` on nested aggregates) and `memset(&s, 0, sizeof s)` (avoids size mismatches and honors pointer/floating-point representations).
+  * Typed constants (`constexpr`): Prefer `static constexpr` for scalar compile-time constants, buffer limits, and capacities (for example, `static constexpr size_t BLK_MAX = 128;`) instead of `#define` numeric macros or anonymous-enum constant hacks. `static constexpr` struct definitions are permitted for read-only tables, **but** member access (`CFG.x`) and array indexing (`ARR[i]`) on `constexpr` aggregates are rejected inside `static_assert` and array bounds under `-Wpedantic` (`-Wgnu-folding-constant`) on IBM Open XL C/C++ 2.2. String literals cannot be initialized as `static constexpr char[]` due to an open Open XL 2.2 compiler bug regarding negative character representation; string constants must remain `static const char[]`. Constants evaluated by preprocessor `#if` directives cannot use `constexpr` and must remain `#define` macros.
+  * Typed enumerations: Every `enum` -- named or anonymous -- must declare an explicit fixed underlying type (`typedef enum name : uint8_t { ... } name;`, `enum : unsigned { ... };`, or 64-bit flag sets `enum : uint64_t { ... };`) so struct sizes and signedness are explicit and ABI-stable.
+  * Binary literals and digit separators: Use `0b...` binary literals and `'` digit separators (`0b1000'0000`, `0x7FFF'FFFF`, `1'048'576`) where they clarify MVS control-block bitmasks, flag bytes, and large capacities. *(In translation units preprocessed for CBMC by an older GNU C preprocessor, pass `-std=c2x` or use plain hex/decimal literals.)*
+  * Preprocessor directives and variadic macros: Prefer `#elifdef` and `#elifndef` over `#elif defined(...)` / `#elif !defined(...)`; use `__has_include(<hdr.h>)` for optional header detection; and use C23 `__VA_OPT__` for variadic macro comma elision (never the non-standard GNU `, ##__VA_ARGS__` extension).
+  * Type inspection (`typeof` / `typeof_unqual`): Use standard `typeof(...)` and `typeof_unqual(...)` (never GNU `__typeof__`) in type-generic macros (`MIN`/`MAX`, `SWAP`, `GROW_ARRAY`). Prefer `typeof_unqual` for temporary locals in macros so `const` arguments do not produce read-only temporaries.
+  * `auto` type inference (strictly restricted): **Forbid `auto` for ordinary local variables, arithmetic, sizes, offsets, and pointers.** Under `-Wconversion` and the Zero Undefined Behavior Policy (4.1), seeing explicit types (`size_t` vs `ssize_t` vs `uint32_t` vs `int`) at declaration sites is critical for bounds and signedness review. **Permit `auto` only inside type-generic macros** for once-evaluated macro temporaries (for example, `#define MAX(a, b) ({ auto _a = (a); auto _b = (b); _a > _b ? _a : _b; })`, or paired with `typeof_unqual`), where the macro has no single concrete type to spell.
+  * Function prototypes (`(void)`): K&R definitions are removed in C23 and `int f()` means `int f(void)`, **but** explicit `(void)` remains mandatory in parameterless declarations and definitions to satisfy `-Wstrict-prototypes` and C17/CBMC tooling.
+  * Qualifier-preserving string searches: Assign `strchr`, `strrchr`, `memchr`, `strstr`, and `strpbrk` on `const` inputs to `const`-qualified pointers; never strip `const` through search calls.
+  * Checked integer arithmetic (`<stdckdint.h>`): Use standard C23 `ckd_add(&res, a, b)`, `ckd_sub(&res, a, b)`, and `ckd_mul(&res, a, b)` (returning `true` on overflow) for capacity and length calculations. Include `<stdckdint.h>` on Linux (`#if !defined(__MVS__) && !defined(__CPROVER__) && __has_include(<stdckdint.h>)`) and fall back to `__builtin_add_overflow` / `__builtin_sub_overflow` / `__builtin_mul_overflow` on z/OS (`__MVS__`) and under CBMC (`__CPROVER__`).
+  * Constrained features:
+    * `#embed`: Permitted for static lookup tables or assets outside CBMC-checked units. Because `#embed` copies raw host bytes without CCSID conversion, embedded text files must be stored as ISO8859-1 (ASCII) in git and pinned by a `static_assert` on length or initial bytes.
+    * `_BitInt(N)` (`wb`/`uwb`): Permitted only for internal exact-width arithmetic (for example, 128-bit intermediate math without GNU `__int128`). **Forbidden in MVS control-block or ABI structs.**
+    * Struct tag compatibility (`N3037`): Keep symmetrical `typedef struct name { ... } name;` (2.1) for normal types; redeclaring compatible struct tags across scopes is permitted only inside zero-overhead generic container macros.
+  * Source character set and trigraphs: `@`, `$`, and `` ` `` are standard C23 basic source characters (safe in Doxygen/Markdown comments and MVS national-character docs under `-Wpedantic`), and trigraphs are removed.
+  * Attributes (use lightly, only where load-bearing): `[[noreturn]]` on non-returning error/exit functions, `[[nodiscard]]` on fallible public APIs and allocators whose return value must not be ignored, `[[fallthrough]]` on intentional switch fallthroughs, and `[[maybe_unused]]` only for conditional-compilation parameters. Do not clutter trivial helpers with unnecessary attributes.
   * Macro-wrapped attributes: Compiler-specific attributes without standardized C23 syntax must be wrapped in macros (for example, `PRINTFLIKE(fmt, args)` and `UNREACHABLE()`).
-  * Typed constants: Scalar typed constants must use `constexpr` (for example, `constexpr size_t mvs_dsn_max = 44;`).
-  * Limitation with IBM Open XL C/C++ 2.2: String literals cannot be initialized as `static constexpr char[]` due to an open compiler bug regarding negative character representation; string constants must remain `static const char[]`.
-  * Feature test macros: Constants evaluated by preprocessor `#if` directives cannot use `constexpr` and must remain macros or anonymous enums.
-  * Standard library constraint: Do not rely on newer C23 library headers not yet supported across target libcs (such as `<stdbit.h>` or `<stdckdint.h>`).
+  * C23 features unsupported on z/OS Open XL C/C++ 2.2 + z/OS LE (do not use directly):
+    * `<stdbit.h>` and `__builtin_stdc_*` (wrap `__builtin_clz`/`__builtin_ctz`/`__builtin_popcount` in `static inline` helpers; check endianness with `__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__`).
+    * `unreachable()` in `<stddef.h>` (use `UNREACHABLE()` -> `__builtin_unreachable()`).
+    * `memset_explicit()` in `<string.h>` (use a helper pairing `memset` with a compiler memory barrier).
+    * Storage-class specifiers on compound literals `(static const T){...}` (`N3038`, unimplemented in Clang; use named `static const` / `static constexpr` objects).
+    * `%wN`/`%wfN` printf length modifiers (`-Wformat-invalid-specifier` on Open XL 2.2; use `<inttypes.h>` or fixed casts), and avoid `%b`/`%B` in `printf`/`snprintf` unless verified against the target z/OS LE runtime.
+    * Nameless variadic `void f(...)` and 1-argument `va_start(ap)` (z/OS LE `<stdarg.h>` requires 2-argument `va_start(ap, last_named)`).
+    * Unparenthesized compound literals containing commas inside `assert(...)` (z/OS LE `<assert.h>` uses 1-parameter `assert(x)`; write `assert(((pair){1, 2}.a == 1))`).
+    * `char8_t` in `<uchar.h>`, `<threads.h>` (`call_once`), and `[[unsequenced]]` / `[[reproducible]]`.
 
 ### 1.2 Compiler Flags and Warnings
 Warnings are treated as fatal defects. Code must compile warning-free under both Clang on Linux and `ibm-clang` on z/OS.
@@ -54,7 +74,7 @@ typedef struct name {
     /* members */
 } name;
 
-typedef enum name {
+typedef enum name : uint8_t {
     /* enumerators */
 } name;
 ```
@@ -70,13 +90,14 @@ typedef struct node {
 } node;
 ```
 
-Enumerations used strictly to group integer constants, flag bits, or key codes without creating a distinct type must remain anonymous and omit typedefs:
+Enumerations used strictly to group related bit flags without creating a distinct type must still declare an explicit underlying type (`enum : unsigned`); standalone scalar limits should use `static constexpr` instead:
 
 ```c
-enum {
-    tui_max_w = 500,
-    tui_max_h = 200
+enum : unsigned {
+    FLAG_READ  = 1u << 0,
+    FLAG_WRITE = 1u << 1,
 };
+static constexpr size_t MAX_ITEMS = 500;
 ```
 
 ### 2.2 Namespace Collision Prevention
@@ -142,6 +163,15 @@ Formatting is strictly enforced via `.clang-format` based on LLVM style:
   * Release entire arenas or roll back to an `arena_marker` in one operation.
   * Disallow scattered individual `malloc`/`free` calls across data structures.
 * Recursive Functions: Must be bounded by an explicit stack-depth guard or runtime stack-limit check, never unconstrained.
+* Variable-Length Arrays (VLAs): Stack VLAs (`char buf[n];`) are strictly forbidden even though C23 separates variably-modified pointer types from VLAs.
+
+### 4.3 Parsers of Untrusted Input
+Code that decodes bytes the shell did not write itself is where memory-safety bugs come from: script text (lexer, parser, here-documents), expansion and arithmetic, patterns, `printf` formats, history and completion input, MVS names, and anything read back from z/OS (catalog and CSI records, PDS directories, the TIOT, `__amrc`). Every such parser has to have been fuzzed or reviewed before a release that changes it.
+
+* Fuzzed: a `libFuzzer` target under `fuzz/` reaches the changed code, and before the release it has run under ASan + UBSan for at least 10 minutes, or until its coverage stops growing, with no finding open. CI's `make fuzz` smoke run does not count; it only shows that the targets still build.
+* Reviewed, where a target cannot reach the code (a z/OS control block, a decoder behind a system call): a written review in the pull request, done as its own pass and not by the change that wrote the code, naming what it reads, the bounds it trusts, and the test that holds each bound.
+* A new parser of untrusted input does not merge without its fuzz target, or that review.
+* The release notes say, for each such parser that changed, which of the two it had.
 
 ## 5. z/OS Platform and Character Set Rules
 
@@ -156,8 +186,9 @@ Projects build in ASCII mode (`-fzos-le-char-mode=ascii`, CCSID 819 / ISO8859-1)
 * Tagging: On z/OS UNIX, source code and text files are tagged ISO8859-1 (`chtag -t -c ISO8859-1`).
 * Files the program creates: In an ASCII build, tag a file opened for writing ISO8859-1 (CCSID 819) at open time via `setccsid()`/`__fchattr()`, the call double-guarded with `#ifdef __MVS__` and `#if (__CHARSET_LIB == 1)`; the shell equivalent is `chtag -tc819`. Bytes and tag then agree, and Language Environment converts for whatever reads the file, EBCDIC tool or ASCII tool. This is the zopen community's convention: [C pipe, C open do not tag newly created file descriptors](https://zopen.community/Guides/CommonSolutions#c-pipe-c-open-do-not-tag-newly-created-file-descriptors).
 * Never retag or reconvert a descriptor the program did not create: inherited stdin, stdout and stderr, and the open file description behind them, belong to whoever started the program. A tag or `F_CONTROL_CVT` change there is visible to every program that later shares it -- whoson 1.12 left a shell writing raw ASCII at an EBCDIC pty by switching conversion off at exit, and 1.13 briefly pinned a CCSID on a loop pipe by restoring a state it had read from that pipe. Saving the setting at startup and putting it back at exit (whoson 1.14) is not enough either: it still writes to the shell's description on every run, so a version mismatch or a crash between the two calls breaks the session. A terminal is left alone.
-* Tagging IBM-1047 is not a rule for programs: an ASCII build that writes ASCII bytes tags 819 and lets the runtime convert. zash's `pipetag` policy, which makes its own pipelines carry IBM-1047 text, is one shell's choice about the descriptors it creates; it is not what a tool writing to a caller's pipe or terminal should do.
-* Runtime Conversion: Use `fcntl(fd, F_CONTROL_CVT, ...)` with `cvtcmd` set to `SETCVTON` or `SETCVTOFF` to manage programmatic conversion, and `QUERYCVT` to read the setting in effect. Change it only on a descriptor the program created. A terminal is never one of them: the shell shares that open file description, so arming it, switching it off, or saving and restoring it all reach the shell's own writes. Write ASCII at a terminal and let the runtime convert it (measured: a plain `printf` of ASCII at an ssh pty arrives readable in zash, bash, zsh and `sh`, while the same bytes through a container that disarms conversion garble the session).
+* A shell is the one program that creates the pipes and files other programs write into, so zash does not tag those 819 itself: a new file gets a deferred tag, which the system fills in with the CCSID of the first program to write, and conversion is switched on for the descriptor (`sys_redir_tag()` in `sys_zos.c`). What zash writes is therefore 819, as the rule above has it, and an EBCDIC program's output keeps its own bytes and its own tag. A pipe or FIFO is tagged outright, because a waiting reader would settle a deferred tag in the writer's place: 819, or 1047 when one of z/OS's own programs writes to it. `docs/tagging.md` has the rules and the test for each; change it before the code. Files only zash writes (here-documents, staged data sets) are tagged 819 outright. An untagged, non-terminal standard output or error that is a regular file or FIFO is EBCDIC by z/OS convention and is written as such (`sys_init()`).
+* zash does not link zoslib, and leaves two things alone that zoslib changes. Standard input it inherits is never converted, so EBCDIC text on an untagged one reaches `read` as raw bytes (`tests/zos/untagged-stdin.sh`); an untagged file zash itself opens with `<` is converted when it is plainly text. And the environment: no `_BPXK_AUTOCVT`, `_EDC_SUSV3` or `_CEE_RUNOPTS` changes for its children, only `_EDC_SIG_DFLT` when unset, and `_BPXK_AUTOCVT=ON` when unset for a program that replaces the shell: a spawned one inherits that state, and exec drops it.
+* Runtime Conversion: Use `fcntl(fd, F_CONTROL_CVT, ...)` with `cvtcmd` set to `SETCVTON` (IBM-1047 and ISO8859-1 only), `SETCVTALL` (any pair Unicode services support, before the first read or write) or `SETCVTOFF` to manage programmatic conversion, and `QUERYCVT` to read the setting in effect. Change it only on a descriptor the program created. A terminal is never one of them: the shell shares that open file description, so arming it, switching it off, or saving and restoring it all reach the shell's own writes. Write ASCII at a terminal and let the runtime convert it (measured: a plain `printf` of ASCII at an ssh pty arrives readable in zash, bash, zsh and `sh`, while the same bytes through a container that disarms conversion garble the session).
 
 ### 5.3 System Data Areas and Control Blocks
 * Reading MVS Control Blocks:
@@ -276,10 +307,10 @@ Target naming conventions:
 ### 7.2 Build Output Discipline
 A build writes files, and where they land decides whether `clean` can be trusted. Every generated file is either under one generated directory or matchable by a name pattern, and `clean` deletes by those patterns instead of naming individual targets.
 
-* Generated files live under one directory: `build/` holds what a build writes and nothing else needs, including helpers compiled from `tests/tools/`, logs, scratch and the z/OS work directories. `docs/`, `cov/` and `tests/out/` are the same idea for the source reference, coverage and test output. A new generated directory is named in `clean` once, and nothing inside it ever is.
-* Products keep their own names, and those names are a pattern. A program the user runs cannot hide in `build/`: it is `zash`, beside `zash-asan`, `zash-ebcdic` and a hand-built `zash64`. The rule that keeps `clean` complete is that every product starts with the program name, so one `rm -f zash*` covers a variant nobody has thought of yet -- including the `zash64e23` an afternoon experiment leaves in the root.
+* Generated files live under one directory: `build/` holds what a build writes and nothing else needs, including helpers compiled from `tests/tools/`, generated reference docs (`build/docs/`), logs, scratch and the z/OS work directories. `cov/` and `tests/out/` are the same idea for coverage and test output. A new generated directory is named in `clean` once, and nothing inside it ever is.
+* Products keep their own names, and those names are a pattern. A program the user runs cannot hide in `build/`: it is `zash`, beside `zash-asan` and a hand-built `zash64`. The rule that keeps `clean` complete is that every product starts with the program name, so one `rm -f zash*` covers a variant nobody has thought of yet -- including the `zash64e23` an afternoon experiment leaves in the root.
 * What else the root collects is named `*.o` or `*.txt`: object files wherever an ad-hoc compile dropped them, and the log a suite or benchmark run was redirected into. Both are deleted by pattern, so no target ever has to add a line.
 * `clean` deletes by pattern, never by an enumerated list of targets. The list is correct the day it is written and stops being complete the first time a target is added, and the failure is silent: the tree fills with stale artifacts that a later build picks up or a `git status` has to explain, and every new variant becomes an edit plus a review.
-* Nothing under version control lives in a directory `clean` removes: a generator script goes next to what it generates (`formal/spec-pdf.sh` beside `formal/zash-spec.typ`), because `rm -rf build` has to stay safe to run at any time.
+* Nothing under version control lives in a directory `clean` removes: a generator script goes next to what it generates (`docs/spec-pdf.sh` beside `docs/zash-spec.typ`), because `rm -rf build` has to stay safe to run at any time.
 * In-source builds are not prohibited: `make` is run from the source root and owns the build state there. This section fixes where the output goes and that `clean` removes all of it, not how the build is invoked.
 * The usual cure is an out-of-tree build -- one object directory, `clean` is one `rm -rf`, the source tree stays pristine. POSIX make cannot express it without the extensions 7.1 forbids (`VPATH`, `%.o: %.c`), the inference rule writes `$@` beside its prerequisite by definition, and a recursive `cd build && make -f ../Makefile` costs every target its relative paths. The naming discipline above gets the same guarantee -- one `rm -rf` plus one glob at the end -- while keeping the flat, portable makefile, and that is why the rule is about names.
