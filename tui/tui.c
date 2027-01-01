@@ -16,7 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifdef __MVS__
+#if defined(__MVS__) && (__CHARSET_LIB == 0)
 #define ESCS "\x27"    /* EBCDIC ESC; the tty converts it to 0x1b */
 #define ESC_CHAR 0x27u /* what a key press of ESC looks like here */
 #else
@@ -850,7 +850,7 @@ static int decode(tui *t) {
         if (k == '\b' ||
             (t->open && t->orig.c_cc[VERASE] != 0 &&
              (unsigned char)k == t->orig.c_cc[VERASE])
-#ifdef __MVS__
+#if defined(__MVS__) && (__CHARSET_LIB == 0)
             || k == 0x07 || k == 0x08 || k == 0x16
 #else
             || k == 127 || k == 8
@@ -1425,7 +1425,7 @@ bool tui_input_key(tui_input *in, int key) {
     /* Handle Backspace before isprint() so control/erase bytes are never
      * mistaken for characters on either ASCII or EBCDIC hosts. */
     if (key == TUI_KEY_BS || key == '\b'
-#ifdef __MVS__
+#if defined(__MVS__) && (__CHARSET_LIB == 0)
         || key == 0x07 || key == 0x08
 #else
         || key == 127
