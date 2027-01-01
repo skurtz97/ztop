@@ -19,13 +19,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "jes.h"
-#include "mdb.h"
-#include "sys.h"
+#include <zsys/zsys.h>
+
 #include "tui.h"
-#include "uss.h"
-#include "vsm.h"
-#include "zmcs.h"
 
 static const char ZTOP_VERSION[] = "0.4";
 
@@ -51,12 +47,6 @@ static_assert(offsetof(zmcs_req, rsn) == 24, "zmcs_req.rsn");
 #endif
 
 #ifdef __MVS__
-/* HLASM upcases the ESD name of the CSECT, so the assembler side is
- * exported as ZVSLIST whatever case the source is written in. */
-extern int zvslist(void *) __asm__("ZVSLIST");
-#pragma linkage(zvslist, OS)
-
-
 /* The 31-bit request block.  VSMLIST cannot be issued in AMODE 64 (MVS
  * Authorized Assembler Services Reference, table 3), so the stub runs in
  * AMODE 31 and addresses this block with L-type instructions: it, its
@@ -203,7 +193,7 @@ static bool fetch_one(vsm_info *v, int area, int space, bool dump) {
         if (dump)
             (void)printf("arena %p work %p len %u\n", (void *)z,
                          (void *)z->work, (unsigned int)sizeof *z);
-        (void)zvslist(req);
+        (void)zsys_vsmlist(req);
         if (req->rc != 0 && req->rc != 4) {
             (void)snprintf(v->err, sizeof v->err, "VSMLIST returned %d",
                            req->rc);
@@ -331,7 +321,7 @@ static void print_area(const vsm_info *v) {
         (void)printf("unallocated %llu bytes in %u blocks, largest %llu",
                      (unsigned long long)v->unalloc, v->unalloc_blocks,
                      (unsigned long long)v->largest_unalloc);
-        for (i = 0; i < v->nregion && i < VSM_MAX_REGION; i++)
+        for (i = 0; i < v->nregion && i < (int)VSM_MAX_REGION; i++)
             (void)printf("%s %08X+%08X", i == 0 ? " regions" : ",",
                          (unsigned int)v->region[i].addr,
                          (unsigned int)v->region[i].len);
@@ -693,7 +683,7 @@ static void build_pvt(app *a) {
         if (a->npvt > 0 && a->pvt[a->npvt - 1].tcb == s->tcb) {
             r = &a->pvt[a->npvt - 1];
         } else {
-            if (a->npvt >= VSM_MAX_SUB)
+            if (a->npvt >= (int)VSM_MAX_SUB)
                 break;
             r = &a->pvt[a->npvt++];
             *r = (pvt_row){s->tcb, 0, 0, 0, 0};
@@ -2350,7 +2340,7 @@ static void apf_refresh(app *a) {
     z->jesw.req.ptr = zssi_addr(z->work);
     z->jesw.req.act = 65536;
     z->jesw.req.rbptr = zssi_addr(z->jesw.buf);
-    (void)zssi(&z->jesw.req);
+    (void)zsys_ssi_call(&z->jesw.req);
     if (z->jesw.req.rc == 0 ||
         (z->jesw.req.rc == 4 &&
          ((unsigned)z->jesw.req.rsn & 0xFFFFu) == 0x0403u)) {
@@ -3073,7 +3063,7 @@ static void log_stop(app *a) {
     if (z != nullptr) {
         z->creq.op = ZMCS_DEACTIVATE;
         z->creq.consid = zmcs_addr(&z->creq_consid);
-        (void)zmcs(&z->creq);
+        (void)zsys_mcs_call(&z->creq);
     }
     a->log_on = false;
 }
@@ -3104,17 +3094,23 @@ static void log_start(app *a) {
         while (blen < 8 && base[blen] != ' ')
             blen++;
         for (int attempt = 0; attempt < 11; attempt++) {
+            char cname_asc[9];
+
             z->creq = (zmcs_req){};
             (void)memcpy(z->creq_name, base, 8);
             if (attempt > 0) {
                 int pos = blen < 8 ? blen : 7;
                 z->creq_name[pos] = (char)('0' + (attempt - 1));
             }
+            (void)memcpy(cname_asc, z->creq_name, 8);
+            cname_asc[8] = '\0';
+            zsys_to_ebcdic(z->creq_name, 8);
             z->creq_consid = 0;
             z->creq.op = ZMCS_ACTIVATE;
             z->creq.name = zmcs_addr(z->creq_name);
             z->creq.consid = zmcs_addr(&z->creq_consid);
-            (void)zmcs(&z->creq);
+            (void)zsys_mcs_call(&z->creq);
+            (void)memcpy(z->creq_name, cname_asc, 8);
             if (z->creq.rc != 4)
                 break; /* 0 = activated, >4 = real error; 4 = name in use */
         }
@@ -3176,7 +3172,7 @@ static void log_poll(app *a) {
     for (i = 0; i < 200; i++) {
         z->mdb_len = (int)sizeof z->mdb;
         z->creq.op = ZMCS_GETMSG;
-        (void)zmcs(&z->creq);
+        (void)zsys_mcs_call(&z->creq);
         a->log_poll_rc = z->creq.rc;
         a->log_poll_rsn = z->creq.rsn;
         if (z->creq.rc == 8) /* nothing queued */
@@ -3223,17 +3219,24 @@ static void log_cmd(app *a, const char *text) {
         (void)snprintf(a->note, sizeof a->note, "cmd: no storage below 2 GB");
         return;
     }
+    char cmd_asc[128];
+
     z->cmd_buf[0] = (unsigned char)((len >> 8) & 0xFFu);
     z->cmd_buf[1] = (unsigned char)(len & 0xFFu);
-    for (size_t i = 0; i < len; i++)
-        z->cmd_buf[2 + i] = (unsigned char)toupper((unsigned char)text[i]);
+    for (size_t i = 0; i < len; i++) {
+        char c = (char)toupper((unsigned char)text[i]);
+        cmd_asc[i] = c;
+        z->cmd_buf[2 + i] = (unsigned char)c;
+    }
+    cmd_asc[len] = '\0';
     z->cmd_buf[2 + len] = '\0';
+    zsys_to_ebcdic((char *)&z->cmd_buf[2], len);
     z->creq.op = ZMCS_CMD;
     z->creq.buf = zmcs_addr(z->cmd_buf);
     z->creq.consid = zmcs_addr(&z->creq_consid);
     z->creq.rc = 0;
     z->creq.rsn = 0;
-    (void)zmcs(&z->creq);
+    (void)zsys_mcs_call(&z->creq);
     a->log_cmd_rc = z->creq.rc;
     a->log_cmd_rsn = z->creq.rsn;
     if (z->creq.rc == 12) {
@@ -3241,7 +3244,7 @@ static void log_cmd(app *a, const char *text) {
                        "cmd: needs APF (extattr +a on a SETUID fs)");
         return;
     }
-    n = snprintf(echo, sizeof echo, ">        %s", (const char *)&z->cmd_buf[2]);
+    n = snprintf(echo, sizeof echo, ">        %s", cmd_asc);
     if (n > 0)
         log_put(a, echo, n > (int)sizeof echo - 1 ? (int)sizeof echo - 1 : n);
     (void)snprintf(a->note, sizeof a->note, "cmd sent: %s",
@@ -5254,7 +5257,7 @@ static bool update(tui_app *ui, const tui_msg *m) {
             return true;
         }
         if (m->key == 'l' || m->key == TUI_KEY_RIGHT) {
-            if (a->spool_col + 8 < JES_SPOOL_COLS)
+            if (a->spool_col + 8 < (int)JES_SPOOL_COLS)
                 a->spool_col += 8;
             return true;
         }

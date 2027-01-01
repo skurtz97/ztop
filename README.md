@@ -44,16 +44,18 @@ widgets for a viewport, a table, tabs, a text input and a status line.
 
 ## Build
 
-z/OS for the real binary, with IBM Open XL in the path:
+z/OS for the real binary, with IBM Open XL in the path and standalone
+[`libzsys`](https://github.com/skurtz97/libzsys) installed (default
+`LIBZSYS=$(HOME)/.local`):
 
 ```sh
-make tag        # once after git checkout: tag the ASCII sources
-make            # ibm-clang -std=c23 -m64; .S/.s are assembled by HLASM
-make auth       # extattr +ap ./ztop (APF + program control)
-make install    # install to $(DESTDIR)$(PREFIX)/sbin/ztop with extattr +ap
-make check      # storage, system and jobs
-make leakcheck  # every mode under the LE storage and heap checks
-make listing    # Open XL 2.2 formatted listings in build/listing/
+make tag                            # once after git checkout: tag the ASCII sources
+make LIBZSYS="$HOME/.local"         # 64-bit ASCII, links against libzsys.so/libzsys.x
+make auth                           # extattr +ap ./ztop (APF + program control)
+make install                        # install to $(DESTDIR)$(PREFIX)/sbin/ztop with extattr +ap
+LIBPATH="$HOME/.local/lib" make check
+make leakcheck                      # every mode under the LE storage and heap checks
+make listing                        # Open XL 2.2 formatted listings in build/listing/
 ```
 
 `PREFIX` defaults to `/usr/local`, so `make install` installs to
